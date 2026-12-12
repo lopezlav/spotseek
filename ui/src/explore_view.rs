@@ -305,8 +305,19 @@ fn card(s: &State, shelf: &str, j: usize, it: &Item, w: f32, play: Play) -> El {
     let sub = if it.subtitle.is_empty() { kind_label(l, &it.kind).to_string() } else { it.subtitle.to_uppercase() };
     let sub = if it.year > 0 && it.kind == "album" { format!("{} · {sub}", it.year) } else { sub };
     let (uri, album) = (it.uri.clone(), it.album.clone());
-    let mut c = col().key(format!("card-{shelf}-{j}")).w(w).gap(6.0).cursor(Cursor::Pointer).role("link").label(&it.title)
-        .on_press(move |s: &mut State| s.explore.open_item(&uri, &album))
+    let mut c = col().key(format!("card-{shelf}-{j}")).w(w).gap(6.0).cursor(Cursor::Pointer).role("link").label(&it.title);
+    c = match &play {
+        // A downloaded song: a double click plays it (so one click does not leave the screen).
+        Some((queue, at)) => {
+            let (queue, at) = (queue.clone(), *at);
+            c.on_double_press_tx(move |s: &mut State, tx: &mut Tx| {
+                s.explore_start(queue.clone(), at);
+                tx.wake_after(std::time::Duration::from_millis(100));
+            })
+        }
+        None => c.on_press(move |s: &mut State| s.explore.open_item(&uri, &album)),
+    };
+    c = c
         .child(pic(s, format!("pic-{shelf}-{j}"), &it.image, &it.title, w, round, j))
         .child(text(it.title.to_uppercase()).font(mono(13.0, 700.0)).color(ink()).wrap().max_lines(2).w_full())
         .child(text(sub).font(mono(11.0, 500.0)).color(muted()).truncate().w_full());
@@ -554,7 +565,15 @@ fn track_list(s: &State, screen: &str, page: &Page, size: [f32; 2]) -> El {
                 .on_press(move |s: &mut State| s.explore_download(&uri))
                 .child(text("↓").font(mono(15.0, 700.0)).color(ink())),
         });
-        if !is_album {
+        if let Some(k) = at[i] {
+            // A downloaded song: a double click on the row plays it. One click does nothing,
+            // so the first click of the two does not leave the screen.
+            let queue = songs.clone();
+            r = r.cursor(Cursor::Pointer).on_double_press_tx(move |s: &mut State, tx: &mut Tx| {
+                s.explore_start(queue.clone(), k);
+                tx.wake_after(std::time::Duration::from_millis(100));
+            });
+        } else if !is_album {
             let (uri, album) = (t.uri.clone(), t.album.clone());
             r = r.cursor(Cursor::Pointer).on_press(move |s: &mut State| s.explore.open_item(&uri, &album));
         }

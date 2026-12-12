@@ -458,6 +458,17 @@ impl State {
         }
     }
 
+    /// A double click on a downloaded song: it plays (it does not pause one that plays).
+    pub fn explore_start(&mut self, queue: Arc<Vec<crate::explore::Song>>, at: usize) {
+        let Some(path) = queue.get(at).map(|s| s.path.clone()) else { return };
+        self.explore.cue(queue, at);
+        let st = self.media.status();
+        let plays = st.path == path && (st.playing || st.buffering);
+        if self.handle.is_some() && !self.demo && !plays {
+            self.media.toggle(&path);
+        }
+    }
+
     /// The next or the previous song of the player's list, from its start.
     pub fn explore_step(&mut self, by: isize) {
         let Some(path) = self.explore.step(by).map(|s| s.path.clone()) else { return };
