@@ -379,6 +379,22 @@ fn scene_playing(s: &mut State) {
     s.now = 2.3;
 }
 
+/// Long names, as real playlists have: in a narrow window they move.
+fn scene_long_names(s: &mut State) {
+    scene_manual(s);
+    let long = [
+        "Knuckleheadz (feat. Ghostface Killah & Raekwon) - 2019 Remaster",
+        "Be What I Want (feat. Paris Texas) [Extended Club Mix]",
+        "¿Qué Vas a Hacer Tan Sola Hoy? - En Vivo en el Estadio Obras",
+        "Performance Actitud (Pose)",
+    ];
+    for (k, name) in long.iter().enumerate() {
+        s.tracks[k * 2 + 1].title = name.to_string();
+    }
+    s.tracks[5].state = TState::Missing;
+    s.name = "Fiesta 2005 y otras canciones para bailar toda la noche".into();
+}
+
 /// The log, open: what happened in plain words, the marked ones explain the waits.
 fn scene_log(s: &mut State) {
     scene_downloading(s);
@@ -426,7 +442,7 @@ fn scene_settings(s: &mut State) {
 fn main() {
     rune::prewarm_gpu();
     let spec = AppSpec {
-        min_size: Some((820.0, 620.0)),
+        min_size: Some(view::MIN_SIZE),
         scenes: &[
             ("pasted", scene_pasted),
             ("invalid", scene_invalid),
@@ -448,6 +464,7 @@ fn main() {
             ("preview", scene_preview),
             ("playing", scene_playing),
             ("log", scene_log),
+            ("long-names", scene_long_names),
             ("update", scene_update),
             ("updating", scene_updating),
             ("update-failed", scene_update_failed),

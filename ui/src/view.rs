@@ -3,7 +3,8 @@
 
 use rune::color::hex;
 use rune::{
-    Color, Curve, Cursor, Cx, Drag, El, Easing, Family, FileDialogOptions, Phase as DragPhase, ScrollSpec, Shape, Spring, SurfaceFit, TextStyle, Transition, Tx, canvas,
+    Align, Color, Curve, Cursor, Cx, Drag, El, Easing, Family, FileDialogOptions, LoopSpec, Phase as DragPhase, ScrollSpec, Shape, Spring, SurfaceFit, TextStyle, Transition, Tx,
+    canvas,
     col, el, row, text, text_input,
 };
 use rune_motion::Cycle;
@@ -71,6 +72,46 @@ fn link_text(key: &str, label: &str) -> El {
     text(label).key(key).font(mono(14.0, 600.0)).color(ink()).cursor(Cursor::Pointer).role("button").label(label)
 }
 
+// ------------------------------------------------------------------ narrow windows
+
+/// The smallest window, in points: a narrow tile next to other software.
+pub const MIN_SIZE: (f32, f32) = (340.0, 520.0);
+
+/// A window that is taller than wide, or not wide: everything is in one column. The songs are a
+/// list, the banners wrap, and the header and the footer use more than one line.
+fn vertical(size: [f32; 2]) -> bool {
+    size[0] < size[1] || size[0] < 760.0
+}
+
+/// Very little width: the buttons go under their text.
+fn tight(size: [f32; 2]) -> bool {
+    size[0] < 560.0
+}
+
+/// A banner for a narrow window: the message wraps, and with very little width the buttons go
+/// under it. The caller gives the fill and the border.
+fn wrap_banner(lead: Option<El>, msg: El, buttons: Vec<El>, under: bool) -> El {
+    let mut line = row().w_full().gap(12.0).center_y();
+    if let Some(x) = lead {
+        line = line.child(x);
+    }
+    line = line.child(msg.wrap().grow(1.0).min_w(0.0));
+    let mut b = col().w_full().px(14.0).py(9.0).gap(8.0);
+    if under && !buttons.is_empty() {
+        let mut below = row().w_full().gap(8.0).justify_end().flex_wrap();
+        for x in buttons {
+            below = below.child(x);
+        }
+        b = b.child(line).child(below);
+    } else {
+        for x in buttons {
+            line = line.child(x);
+        }
+        b = b.child(line);
+    }
+    b
+}
+
 // ------------------------------------------------------------------ root
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -88,9 +129,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(grid(size))
         .child(body);
     if s.settings_open {
-        root = root.child(settings_panel(s));
+        root = root.child(settings_panel(s, size));
     } else if s.login_open {
-        root = root.child(login_window(s));
+        root = root.child(login_window(s, size));
     }
     root
 }
@@ -123,9 +164,11 @@ fn idle(s: &State, size: [f32; 2]) -> El {
     let l = s.lang;
     let ok = s.link_url().is_some();
     let has_text = !s.link.text.trim().is_empty();
-    let field_w = (size[0] - 220.0).clamp(280.0, 680.0);
-    let field = text_input(&s.link, mono(24.0, 500.0)).key("link").single_line().w_full().caret(ink(), red().alpha(0.25))
-        .color(ink()).placeholder("https://open.spotify.com/…", muted())
+    let v = vertical(size);
+    let pad = if v { 18.0 } else { 44.0 };
+    let field_w = if v { (size[0] - pad * 2.0 - 76.0).clamp(160.0, 680.0) } else { (size[0] - 220.0).clamp(280.0, 680.0) };
+    let field = text_input(&s.link, mono(if tight(size) { 17.0 } else { 24.0 }, 500.0)).key("link").single_line().w_full().caret(ink(), red().alpha(0.25))
+        .color(ink()).placeholder(if tight(size) { "open.spotify.com/…" } else { "https://open.spotify.com/…" }, muted())
         .on_edit(|s: &mut State| &mut s.link)
         .on_submit(|s: &mut State, _: &mut Tx| s.start());
     let underline = el().key("underline").w_full().h(4.0)
@@ -147,45 +190,55 @@ fn idle(s: &State, size: [f32; 2]) -> El {
     };
     let no_account = s.account == Account::None;
     let hint_color = if has_text && !ok { red() } else { muted() };
-    let footer = row().w_full().h(40.0).center_y().justify_between()
-        .child(text(format!("{} · MP3 {}", s.settings.short_dir(), s.settings.bitrate)).key("where").font(mono(14.0, 500.0)).color(ink())
-            .cursor(Cursor::Pointer).on_press(|s: &mut State| s.settings_open = true))
-        .child(row().gap(28.0).center_y()
-            .child(pick_toggle(s))
-            .child(link_text("open-history", l.t("HISTORY", "HISTORIAL")).on_press(|s: &mut State| {
-                s.show_history = true;
-                s.open = None;
-            }))
-            .child(row().key("open-settings-row").gap(10.0).center_y()
-                .child(if no_account { ping("settings-ping") } else { el().key("settings-ping") })
-                .child(link_text("open-settings", l.t("SETTINGS", "AJUSTES")).on_press(|s: &mut State| s.settings_open = true))));
+    let place = text(format!("{} · MP3 {}", s.settings.short_dir(), s.settings.bitrate)).key("where").font(mono(14.0, 500.0)).color(ink())
+        .cursor(Cursor::Pointer).on_press(|s: &mut State| s.settings_open = true);
+    let history = link_text("open-history", l.t("HISTORY", "HISTORIAL")).on_press(|s: &mut State| {
+        s.show_history = true;
+        s.open = None;
+    });
+    let settings = row().key("open-settings-row").gap(if v && !no_account { 0.0 } else { 10.0 }).center_y()
+        .child(if no_account { ping("settings-ping") } else { el().key("settings-ping") })
+        .child(link_text("open-settings", l.t("SETTINGS", "AJUSTES")).on_press(|s: &mut State| s.settings_open = true));
+    let footer = if v {
+        // The same things, on as many lines as they need.
+        col().w_full().gap(12.0)
+            .child(place.truncate().w_full())
+            .child(row().w_full().gaps(12.0, 22.0).center_y().flex_wrap().child(pick_toggle(s)).child(history).child(settings))
+    } else {
+        row().w_full().h(40.0).center_y().justify_between()
+            .child(place)
+            .child(row().gap(28.0).center_y().child(pick_toggle(s)).child(history).child(settings))
+    };
     // Without an account everything comes from YouTube Music: say so, and offer to sign in.
     let account_note = if no_account {
-        row().key("no-account").gap(10.0).center_y().cursor(Cursor::Pointer).role("button")
+        let note = text(l.t("NOT SIGNED IN TO SOULSEEK · DOWNLOADS COME FROM YOUTUBE MUSIC (SLOWER) · SIGN IN →", "NO INICIASTE SESIÓN EN SOULSEEK · LAS DESCARGAS VIENEN DE YOUTUBE MUSIC (MÁS LENTO) · ENTRÁ →"))
+            .font(mono(12.0, 600.0)).color(red());
+        let r = row().key("no-account").gap(10.0).center_y().cursor(Cursor::Pointer).role("button")
             .on_press(|s: &mut State| s.login_open = true)
-            .child(ping("no-account-ping"))
-            .child(text(l.t("NOT SIGNED IN TO SOULSEEK · DOWNLOADS COME FROM YOUTUBE MUSIC (SLOWER) · SIGN IN →", "NO INICIASTE SESIÓN EN SOULSEEK · LAS DESCARGAS VIENEN DE YOUTUBE MUSIC (MÁS LENTO) · ENTRÁ →"))
-                .font(mono(12.0, 600.0)).color(red()))
+            .child(ping("no-account-ping"));
+        if v { r.w_full().child(note.wrap().grow(1.0).min_w(0.0)) } else { r.child(note) }
     } else {
         el().key("no-account")
     };
-    let mut page = col().key("idle").w_full().h_full().px(44.0).pt(36.0).pb(14.0).gap(18.0);
+    let hint_el = text(hint).key("hint").font(mono(12.0, 500.0)).color(hint_color);
+    let hint_el = if v { hint_el.w_full().wrap().align(Align::Center) } else { hint_el };
+    let mut page = col().key("idle").w_full().h_full().px(pad).pt(if v { 22.0 } else { 36.0 }).pb(14.0).gap(18.0);
     if s.update != Up::None {
-        page = page.child(update_banner(s));
+        page = page.child(update_banner(s, size));
     }
     page
-        .child(headline(s, l.t("Paste a Spotify link", "Pegá un link de Spotify")).grow(1.0).min_h(160.0))
+        .child(headline(s, l.t("Paste a Spotify link", "Pegá un link de Spotify")).grow(1.0).min_h(if v { 90.0 } else { 160.0 }))
         .child(row().w_full().center().gap(18.0).pt(10.0)
             .child(col().w(field_w).gap(6.0).child(field).child(underline))
             .child(go))
-        .child(row().w_full().center().child(text(hint).key("hint").font(mono(12.0, 500.0)).color(hint_color)))
+        .child(row().w_full().center().child(hint_el))
         .child(row().w_full().center().child(account_note))
         .child(el().h(8.0))
         .child(footer)
 }
 
 /// A newer Spotseek: UPDATE downloads it and starts it again; LATER hides this version.
-fn update_banner(s: &State) -> El {
+fn update_banner(s: &State, size: [f32; 2]) -> El {
     let l = s.lang;
     let small = |key: &str, label: &str, dark: bool, fg_light: Color| {
         let (bg, fg) = if dark { (ink(), yellow()) } else { (Color::TRANSPARENT, fg_light) };
@@ -233,12 +286,17 @@ fn update_banner(s: &State) -> El {
         Up::None => (String::new(), vec![]),
     };
     let failed = matches!(s.update, Up::Failed { .. });
-    let mut line = row().w_full().h(40.0).px(14.0).gap(12.0).center_y()
-        .child(el().size(9.0, 9.0).radius(5.0).fill(if failed { red() } else { ink() }).cycle(BLINK))
-        .child(text(msg).key("update-msg").font(mono(12.0, 600.0)).color(if failed { red() } else { ink() }).truncate().grow(1.0).min_w(0.0));
-    for b in buttons {
-        line = line.child(b);
-    }
+    let dot = el().size(9.0, 9.0).radius(5.0).fill(if failed { red() } else { ink() }).cycle(BLINK);
+    let msg = text(msg).key("update-msg").font(mono(12.0, 600.0)).color(if failed { red() } else { ink() });
+    let line = if vertical(size) {
+        wrap_banner(Some(dot), msg, buttons, tight(size))
+    } else {
+        let mut line = row().w_full().h(40.0).px(14.0).gap(12.0).center_y().child(dot).child(msg.truncate().grow(1.0).min_w(0.0));
+        for b in buttons {
+            line = line.child(b);
+        }
+        line
+    };
     let mut banner = col().key("update-banner").w_full().fill(if failed { paper() } else { yellow() }).border(2.0, if failed { red() } else { ink() })
         .transition(Transition::offset(0.0, -10.0).combined(Transition::opacity()))
         .child(line);
@@ -269,7 +327,7 @@ fn pick_toggle(s: &State) -> El {
 
 /// PLAY: ON CLICK / ON HOVER, in the footer of the download screen (away from the track grid,
 /// so reaching it does not sweep over songs). The live mode fills red.
-fn play_toggle(s: &State) -> El {
+fn play_toggle(s: &State, with_label: bool) -> El {
     let l = s.lang;
     let part = |key: &str, label: &str, on: bool, live: bool, hover: bool| {
         row().key(key).h(24.0).px(8.0).center().cursor(Cursor::Pointer).role("button").label(label)
@@ -279,7 +337,7 @@ fn play_toggle(s: &State) -> El {
     };
     let hover = s.settings.hover_play;
     row().key("play-mode").gap(8.0).center_y()
-        .child(text(l.t("PLAY:", "SONAR:")).font(mono(12.0, 600.0)).color(muted()))
+        .child(if with_label { text(l.t("PLAY:", "SONAR:")).font(mono(12.0, 600.0)).color(muted()) } else { el() })
         .child(row().border(2.0, ink())
             .child(part("play-click", l.t("ON CLICK", "AL CLIC"), !hover, false, false))
             .child(part("play-hover", l.t("ON HOVER", "AL PASAR"), hover, true, true)))
@@ -351,20 +409,48 @@ fn peer_label(s: &State) -> String {
 
 fn working(s: &State, size: [f32; 2]) -> El {
     let l = s.lang;
+    let (v, tg) = (vertical(size), tight(size));
+    // The side padding of the header and the footer, and of the content.
+    let (edge, pad) = if v { (16.0, 16.0) } else { (24.0, 28.0) };
     let n = s.tracks.len();
     let coll = if n == 0 { "…".to_string() } else { format!("{}: {} · {}", l.kind(&s.kind), s.name.to_uppercase(), l.tracks(n)) };
-    let header = row().key("header").w_full().h(68.0).px(24.0).center_y().justify_between()
-        .child(col().gap(4.0).shrink().min_w(0.0)
-            .child(row().gap(8.0).center_y()
-                .child(el().size(9.0, 9.0).radius(5.0).fill(if s.phase == Phase::Failed { red() } else { ink() }).cycle(BLINK))
-                .child(text(status(s)).key("status").font(mono(15.0, 600.0)).color(ink())))
-            .child(text(s.running_link.clone()).font(mono(12.0, 400.0)).color(muted()).truncate()))
-        .child(row().center_y()
-            .child(stat("stat-coll", l.t("COLLECTION", "COLECCIÓN"), coll))
-            .child(el().w(2.0).h(34.0).fill(ink()))
-            .child(stat("stat-progress", l.t("PROGRESS", "PROGRESO"), format!("{}/{}", s.finished(), n)))
-            .child(el().w(2.0).h(34.0).fill(ink()))
-            .child(stat("stat-speed", l.t("SPEED", "VELOCIDAD"), fmt_speed(s.speed))));
+    let dot = el().size(9.0, 9.0).radius(5.0).fill(if s.phase == Phase::Failed { red() } else { ink() }).cycle(BLINK);
+    let progress = format!("{}/{}", s.finished(), n);
+    let header = if v {
+        // Two lines: what it does, then the name of the list and the numbers. Long text moves.
+        let small = |key: &str, label: &str, value: String| {
+            col().key(key).gap(2.0).items_end()
+                .child(text(label.to_string()).font(mono(10.0, 600.0)).color(muted()))
+                .child(text(value).font(mono(13.0, 600.0)).color(ink()))
+        };
+        let small_w = |label: &str, value: &str| mono_w(label, 10.0).max(mono_w(value, 13.0));
+        let (p_label, s_label, speed) = (l.t("PROGRESS", "PROGRESO"), l.t("SPEED", "VELOCIDAD"), fmt_speed(s.speed));
+        let inner = size[0] - edge * 2.0;
+        let coll_w = (inner - small_w(p_label, &progress) - small_w(s_label, &speed) - 14.0 * 2.0 - 4.0).max(60.0);
+        col().key("header").w_full().px(edge).py(10.0).gap(8.0)
+            .child(row().w_full().gap(8.0).center_y()
+                .child(dot)
+                .child(ticker("status", status(s), inner - 17.0, if tg { 13.0 } else { 15.0 }, 600.0, ink(), false)))
+            .child(row().w_full().gap(14.0).items_end()
+                .child(col().gap(2.0).grow(1.0).min_w(0.0)
+                    .child(text(l.t("COLLECTION", "COLECCIÓN")).font(mono(10.0, 600.0)).color(muted()))
+                    .child(ticker("stat-coll", &coll, coll_w, 13.0, 600.0, ink(), false)))
+                .child(small("stat-progress", p_label, progress))
+                .child(small("stat-speed", s_label, speed)))
+    } else {
+        row().key("header").w_full().h(68.0).px(24.0).center_y().justify_between()
+            .child(col().gap(4.0).shrink().min_w(0.0)
+                .child(row().gap(8.0).center_y()
+                    .child(dot)
+                    .child(text(status(s)).key("status").font(mono(15.0, 600.0)).color(ink())))
+                .child(text(s.running_link.clone()).font(mono(12.0, 400.0)).color(muted()).truncate()))
+            .child(row().center_y()
+                .child(stat("stat-coll", l.t("COLLECTION", "COLECCIÓN"), coll))
+                .child(el().w(2.0).h(34.0).fill(ink()))
+                .child(stat("stat-progress", l.t("PROGRESS", "PROGRESO"), progress))
+                .child(el().w(2.0).h(34.0).fill(ink()))
+                .child(stat("stat-speed", l.t("SPEED", "VELOCIDAD"), fmt_speed(s.speed))))
+    };
     let rule = || el().w_full().h(2.0).fill(ink());
 
     let pct = (s.progress() * 100.0).round() as u32;
@@ -373,10 +459,10 @@ fn working(s: &State, size: [f32; 2]) -> El {
         .child(row().w_full().justify_between()
             .child(text(format!("⟵ {}", s.settings.short_dir().to_uppercase())).font(mono(11.0, 600.0)).color(muted()))
             .child(text(peer_label(s)).key("peer").font(mono(11.0, 600.0)).color(ink())))
-        .child(el().key("bar").w_full().h(62.0).radius(31.0).border(2.5, ink()).fill(Color::WHITE)
+        .child(el().key("bar").w_full().h(if tg { 44.0 } else { 62.0 }).radius(if tg { 22.0 } else { 31.0 }).border(2.5, ink()).fill(Color::WHITE)
             .child(el().key("bar-fx").effect(gfx::BAR).effect_data(s.bar()).absolute(0.0, 0.0).w_full().h_full().label(format!("{pct} percent"))))
         .child(row().w_full().justify_between()
-            .child(text(format!("{pct}%")).key("pct").font(display(30.0)).color(ink()))
+            .child(text(format!("{pct}%")).key("pct").font(display(if tg { 24.0 } else { 30.0 })).color(ink()))
             .child(text(format!("{} {} · {} {}", s.count(TState::Done), l.t("DONE", "LISTAS"), left, l.t("LEFT", "FALTAN"))).font(mono(12.0, 600.0)).color(ink())));
 
     let mut below = col().key("below").w_full().grow(1.0).min_h(0.0).gap(10.0);
@@ -387,56 +473,75 @@ fn working(s: &State, size: [f32; 2]) -> El {
         }
         below = below.child(failed
             .child(text(if s.error.is_empty() { l.t("Something went wrong.", "Algo salió mal.").into() } else { s.error.clone() }).font(mono(13.0, 500.0)).color(red()).wrap())
-            .child(row().gap(14.0)
+            .child(row().gap(14.0).flex_wrap()
                 .child(button("retry", l.t("TRY AGAIN", "PROBÁ DE NUEVO"), true).on_press(|s: &mut State| s.start()))
                 .child(button("new-link", l.t("NEW DOWNLOAD", "NUEVA DESCARGA"), false).on_press(|s: &mut State| s.new_link()))));
     } else {
         if s.login_problem || s.account == Account::None {
-            below = below.child(account_banner(s));
+            below = below.child(account_banner(s, size));
         }
         if s.soulseek_down {
-            below = below.child(down_banner(s));
+            below = below.child(down_banner(s, size));
         } else if let Some(quiet) = s.soulseek_wait() {
-            below = below.child(wait_banner(s, quiet));
+            below = below.child(wait_banner(s, quiet, size));
         }
         if s.asking() > 0 {
-            below = below.child(ask_banner(s));
+            below = below.child(ask_banner(s, size));
         }
         if s.choosing() > 0 {
-            below = below.child(choose_banner(s));
+            below = below.child(choose_banner(s, size));
         }
-        below = below.child(track_grid(s, size[0] - 56.0));
+        below = below.child(track_grid(s, size[0] - pad * 2.0, v));
     }
 
-    let footer = row().key("footer").w_full().h(46.0).px(24.0).gap(18.0).center_y()
-        .child(row().key("stop").gap(8.0).center_y().cursor(Cursor::Pointer).role("button").label("Stop")
-            .on_press(|s: &mut State| if s.phase == Phase::Running { s.stop() } else { s.new_link() })
-            .child(el().size(16.0, 16.0).radius(8.0).border(2.0, ink()))
-            .child(text(match (s.phase, s.stopping) {
-                (Phase::Running, true) => l.t("STOP NOW", "FRENAR YA"),
-                (Phase::Running, false) => l.t("STOP", "FRENAR"),
-                _ => l.t("BACK", "VOLVER"),
-            }).font(mono(13.0, 600.0)).color(ink())))
-        .child(now_playing(s))
-        .child(play_toggle(s))
-        .child(log_line(s))
-        .child(text("SPOTSEEK").font(mono(13.0, 600.0)).color(ink()));
+    let stop = row().key("stop").gap(8.0).center_y().cursor(Cursor::Pointer).role("button").label("Stop")
+        .on_press(|s: &mut State| if s.phase == Phase::Running { s.stop() } else { s.new_link() })
+        .child(el().size(16.0, 16.0).radius(8.0).border(2.0, ink()))
+        .child(text(match (s.phase, s.stopping) {
+            (Phase::Running, true) => l.t("STOP NOW", "FRENAR YA"),
+            (Phase::Running, false) => l.t("STOP", "FRENAR"),
+            _ => l.t("BACK", "VOLVER"),
+        }).font(mono(13.0, 600.0)).color(ink()));
+    let footer = if v {
+        // Lines: what plays (when something does), the newest note, then the buttons.
+        let mut f = col().key("footer").w_full().px(edge).py(8.0).gap(8.0);
+        let st = s.media.status();
+        if !st.path.is_empty() && st.error.is_empty() {
+            // The button, the speaker, the live line, the gaps and the border take about 160.
+            f = f.child(now_playing(s, (size[0] - edge * 2.0 - 160.0).max(60.0)).w_full());
+        }
+        f.child(row().w_full().child(log_line(s)))
+            .child(row().w_full().h(30.0).gap(14.0).center_y().justify_between().child(stop).child(play_toggle(s, size[0] >= 400.0)))
+    } else {
+        row().key("footer").w_full().h(46.0).px(24.0).gap(18.0).center_y()
+            .child(stop)
+            .child(now_playing(s, 190.0))
+            .child(play_toggle(s, true))
+            .child(log_line(s))
+            .child(text("SPOTSEEK").font(mono(13.0, 600.0)).color(ink()))
+    };
 
-    let hl = (size[1] * 0.25).clamp(110.0, 240.0);
+    // In a narrow window the word is as wide as the window, so its height comes from the width.
+    // A low window has no room for it: the list is more useful.
+    let hl = if v && size[1] < 640.0 { 0.0 } else if v { ((size[0] - pad * 2.0) / 4.6).clamp(50.0, 170.0).min(size[1] * 0.22) } else { (size[1] * 0.25).clamp(110.0, 240.0) };
     col().key("working").w_full().h_full()
         .child(header)
         .child(rule())
-        .child(col().w_full().grow(1.0).min_h(0.0).px(28.0).pt(18.0).gap(16.0)
-            .child(headline(s, status(s)).h(hl))
-            .child(bar)
-            .child(below))
-        .child(log_drawer(s, (size[1] * 0.42).clamp(220.0, 440.0)))
+        .child({
+            let mut body = col().w_full().grow(1.0).min_h(0.0).px(pad).pt(if v { 12.0 } else { 18.0 }).gap(if v { 12.0 } else { 16.0 });
+            if hl > 0.0 {
+                body = body.child(headline(s, status(s)).h(hl));
+            }
+            // In a very low window the banners can be taller than the room: they must not cover the footer.
+            if v { body.clip_rounded(0.0) } else { body }.child(bar).child(below)
+        })
+        .child(log_drawer(s, (size[1] * 0.42).clamp(220.0, 440.0), size))
         .child(rule())
         .child(footer)
 }
 
 /// "You already have these": the answer for all of them, and the countdown to "skip".
-fn ask_banner(s: &State) -> El {
+fn ask_banner(s: &State, size: [f32; 2]) -> El {
     let l = s.lang;
     let n = s.asking();
     let dir = s.settings.short_dir().to_uppercase();
@@ -459,18 +564,23 @@ fn ask_banner(s: &State) -> El {
             .hover(red())
             .child(text(label).font(mono(12.0, 600.0)).color(fg))
     };
+    let msg = text(msg).key("ask-msg").font(mono(13.0, 600.0)).color(ink());
+    let again = small("ask-again", l.t("DOWNLOAD AGAIN", "DESCARGAR DE NUEVO"), false).on_press(|s: &mut State| s.decide_all(true));
+    let skip = small("ask-skip", l.t("SKIP", "SALTEAR"), true).on_press(|s: &mut State| s.decide_all(false));
+    let line = if vertical(size) {
+        wrap_banner(None, msg, vec![again, skip], tight(size))
+    } else {
+        row().w_full().h(46.0).px(14.0).gap(12.0).center_y().child(msg.truncate().grow(1.0).min_w(0.0)).child(again).child(skip)
+    };
     col().key("ask").w_full().fill(yellow()).border(2.0, ink())
         .transition(Transition::offset(0.0, -10.0).combined(Transition::opacity()))
-        .child(row().w_full().h(46.0).px(14.0).gap(12.0).center_y()
-            .child(text(msg).key("ask-msg").font(mono(13.0, 600.0)).color(ink()).truncate().grow(1.0).min_w(0.0))
-            .child(small("ask-again", l.t("DOWNLOAD AGAIN", "DESCARGAR DE NUEVO"), false).on_press(|s: &mut State| s.decide_all(true)))
-            .child(small("ask-skip", l.t("SKIP", "SALTEAR"), true).on_press(|s: &mut State| s.decide_all(false))))
+        .child(line)
         // The time left, as a bar that runs out.
         .child(el().key("ask-time").h(4.0).w_frac(frac).fill(ink()).motion(Spring::new(0.15, 0.0)))
 }
 
 /// Manual mode: songs wait for a pick. Open one to see its files, or take the best for all.
-fn choose_banner(s: &State) -> El {
+fn choose_banner(s: &State, size: [f32; 2]) -> El {
     let l = s.lang;
     let n = s.choosing();
     let msg = match (l, n) {
@@ -479,45 +589,57 @@ fn choose_banner(s: &State) -> El {
         (Lang::Es, 1) => "1 CANCIÓN ESPERA QUE ELIJAS · TOCALA PARA VER SUS ARCHIVOS".to_string(),
         (Lang::Es, n) => format!("{n} CANCIONES ESPERAN QUE ELIJAS · TOCÁ UNA PARA VER SUS ARCHIVOS"),
     };
-    row().key("choose").w_full().h(40.0).px(14.0).gap(12.0).center_y().fill(yellow()).border(2.0, ink())
-        .transition(Transition::offset(0.0, -10.0).combined(Transition::opacity()))
-        .child(el().size(9.0, 9.0).radius(5.0).fill(ink()).cycle(BLINK))
-        .child(text(msg).key("choose-msg").font(mono(12.0, 600.0)).color(ink()).truncate().grow(1.0).min_w(0.0))
-        .child(row().key("choose-best").h(28.0).px(10.0).center().fill(ink()).cursor(Cursor::Pointer).role("button").hover(red())
-            .on_press(|s: &mut State| s.pick_best_for_all())
-            .child(text(l.t("BEST FILE FOR ALL", "EL MEJOR PARA TODAS")).font(mono(12.0, 600.0)).color(yellow())))
+    let dot = el().size(9.0, 9.0).radius(5.0).fill(ink()).cycle(BLINK);
+    let msg = text(msg).key("choose-msg").font(mono(12.0, 600.0)).color(ink());
+    let best = row().key("choose-best").h(28.0).px(10.0).center().fill(ink()).cursor(Cursor::Pointer).role("button").hover(red())
+        .on_press(|s: &mut State| s.pick_best_for_all())
+        .child(text(l.t("BEST FILE FOR ALL", "EL MEJOR PARA TODAS")).font(mono(12.0, 600.0)).color(yellow()));
+    let b = if vertical(size) {
+        wrap_banner(Some(dot), msg, vec![best], tight(size)).key("choose")
+    } else {
+        row().key("choose").w_full().h(40.0).px(14.0).gap(12.0).center_y().child(dot).child(msg.truncate().grow(1.0).min_w(0.0)).child(best)
+    };
+    b.fill(yellow()).border(2.0, ink()).transition(Transition::offset(0.0, -10.0).combined(Transition::opacity()))
 }
 
 /// No Soulseek account, or the engine could not sign in: everything comes from YouTube Music.
-fn account_banner(s: &State) -> El {
+fn account_banner(s: &State, size: [f32; 2]) -> El {
     let l = s.lang;
     let msg = if s.login_problem {
         l.t("SOULSEEK COULD NOT SIGN IN · USING YOUTUBE MUSIC · CHECK YOUR ACCOUNT", "SOULSEEK NO PUDO INICIAR SESIÓN · SE USA YOUTUBE MUSIC · REVISÁ TU CUENTA")
     } else {
         l.t("NO SOULSEEK ACCOUNT · EVERYTHING COMES FROM YOUTUBE MUSIC (SLOWER)", "SIN CUENTA DE SOULSEEK · TODO VIENE DE YOUTUBE MUSIC (MÁS LENTO)")
     };
-    row().key("account-banner").w_full().h(40.0).px(14.0).gap(12.0).center_y().border(2.0, red())
-        .child(ping("account-banner-ping"))
-        .child(text(msg).font(mono(12.0, 600.0)).color(red()).truncate().grow(1.0).min_w(0.0))
-        .child(row().key("account-banner-go").h(28.0).px(10.0).center().fill(red()).cursor(Cursor::Pointer).role("button")
-            .on_press(|s: &mut State| s.settings_open = true)
-            .child(text(l.t("ACCOUNT", "CUENTA")).font(mono(12.0, 600.0)).color(paper())))
+    let msg = text(msg).font(mono(12.0, 600.0)).color(red());
+    let go = row().key("account-banner-go").h(28.0).px(10.0).center().fill(red()).cursor(Cursor::Pointer).role("button")
+        .on_press(|s: &mut State| s.settings_open = true)
+        .child(text(l.t("ACCOUNT", "CUENTA")).font(mono(12.0, 600.0)).color(paper()));
+    let b = if vertical(size) {
+        wrap_banner(Some(ping("account-banner-ping")), msg, vec![go], tight(size)).key("account-banner")
+    } else {
+        row().key("account-banner").w_full().h(40.0).px(14.0).gap(12.0).center_y().child(ping("account-banner-ping")).child(msg.truncate().grow(1.0).min_w(0.0)).child(go)
+    };
+    b.border(2.0, red())
 }
 
 /// The Soulseek session dropped: the engine signs in again; nothing is lost.
-fn down_banner(s: &State) -> El {
+fn down_banner(s: &State, size: [f32; 2]) -> El {
     let l = s.lang;
-    row().key("down-banner").w_full().h(40.0).px(14.0).gap(12.0).center_y().border(2.0, red()).fill(paper())
-        .transition(Transition::offset(0.0, -10.0).combined(Transition::opacity()))
-        .child(el().size(9.0, 9.0).radius(5.0).fill(red()).cycle(BLINK))
-        .child(text(l.t("SOULSEEK DISCONNECTED · SIGNING IN AGAIN · THE DOWNLOADS WAIT", "SOULSEEK SE DESCONECTÓ · VOLVIENDO A ENTRAR · LAS DESCARGAS ESPERAN"))
-            .font(mono(12.0, 600.0)).color(red()).truncate().grow(1.0).min_w(0.0))
-        .child(row().key("down-log").h(28.0).px(10.0).center().fill(red()).cursor(Cursor::Pointer).role("button")
-            .on_press_tx(|s: &mut State, tx: &mut Tx| {
-                tx.motion_curve(Curve::tween(0.22, EASE_OUT));
-                s.log_open = true;
-            })
-            .child(text(l.t("WHY? ↑", "¿POR QUÉ? ↑")).font(mono(12.0, 600.0)).color(paper())))
+    let dot = el().size(9.0, 9.0).radius(5.0).fill(red()).cycle(BLINK);
+    let msg = text(l.t("SOULSEEK DISCONNECTED · SIGNING IN AGAIN · THE DOWNLOADS WAIT", "SOULSEEK SE DESCONECTÓ · VOLVIENDO A ENTRAR · LAS DESCARGAS ESPERAN"))
+        .font(mono(12.0, 600.0)).color(red());
+    let why = row().key("down-log").h(28.0).px(10.0).center().fill(red()).cursor(Cursor::Pointer).role("button")
+        .on_press_tx(|s: &mut State, tx: &mut Tx| {
+            tx.motion_curve(Curve::tween(0.22, EASE_OUT));
+            s.log_open = true;
+        })
+        .child(text(l.t("WHY? ↑", "¿POR QUÉ? ↑")).font(mono(12.0, 600.0)).color(paper()));
+    let b = if vertical(size) {
+        wrap_banner(Some(dot), msg, vec![why], tight(size)).key("down-banner")
+    } else {
+        row().key("down-banner").w_full().h(40.0).px(14.0).gap(12.0).center_y().child(dot).child(msg.truncate().grow(1.0).min_w(0.0)).child(why)
+    };
+    b.border(2.0, red()).fill(paper()).transition(Transition::offset(0.0, -10.0).combined(Transition::opacity()))
 }
 
 fn level_color(lv: Level) -> Color {
@@ -555,7 +677,7 @@ fn log_line(s: &State) -> El {
 
 /// The log, sliding up from the footer: what happened, in plain words, newest at the bottom.
 /// The things that explain a slow or stopped run are marked. The technical lines on request.
-fn log_drawer(s: &State, open_h: f32) -> El {
+fn log_drawer(s: &State, open_h: f32, size: [f32; 2]) -> El {
     let l = s.lang;
     let mut d = el().key("log-drawer").w_full().h(if s.log_open { open_h } else { 0.0 }).clip_rounded(0.0).motion(Spring::new(0.22, 0.0));
     if !s.log_open {
@@ -565,15 +687,17 @@ fn log_drawer(s: &State, open_h: f32) -> El {
         row().key(key).h(24.0).px(8.0).center().border(1.5, paper()).fill(if on { paper() } else { Color::TRANSPARENT }).cursor(Cursor::Pointer).role("button")
             .child(text(label.to_string()).font(mono(10.5, 600.0)).color(if on { ink() } else { paper() }))
     };
-    let head = row().key("log-head").w_full().h(40.0).px(24.0).gap(14.0).center_y()
-        .child(text(l.t("WHAT IS GOING ON", "QUÉ ESTÁ PASANDO")).font(mono(13.0, 600.0)).color(paper()))
-        .child(text(l.t("MARKED: WHAT SLOWS OR STOPS IT", "MARCADO: LO QUE FRENA O DETIENE")).font(mono(10.5, 500.0)).color(paper().alpha(0.5)).truncate().grow(1.0).min_w(0.0))
-        .child(toggle("log-tech", l.t("TECHNICAL DETAILS", "DETALLES TÉCNICOS"), s.log_tech).on_press(|s: &mut State| s.log_tech = !s.log_tech))
+    let (v, tg) = (vertical(size), tight(size));
+    let edge = if v { 16.0 } else { 24.0 };
+    let head = row().key("log-head").w_full().h(40.0).px(edge).gap(if tg { 8.0 } else { 14.0 }).center_y()
+        .child(text(l.t("WHAT IS GOING ON", "QUÉ ESTÁ PASANDO")).font(mono(if tg { 11.5 } else { 13.0 }, 600.0)).color(paper()))
+        .child(text(if tg { "" } else { l.t("MARKED: WHAT SLOWS OR STOPS IT", "MARCADO: LO QUE FRENA O DETIENE") }).font(mono(10.5, 500.0)).color(paper().alpha(0.5)).truncate().grow(1.0).min_w(0.0))
+        .child(toggle("log-tech", if tg { l.t("TECHNICAL", "TÉCNICO") } else { l.t("TECHNICAL DETAILS", "DETALLES TÉCNICOS") }, s.log_tech).on_press(|s: &mut State| s.log_tech = !s.log_tech))
         .child(toggle("log-close", l.t("CLOSE ▼", "CERRAR ▼"), false).on_press_tx(|s: &mut State, tx: &mut Tx| {
             tx.motion_curve(Curve::tween(0.22, EASE_OUT));
             s.log_open = false;
         }));
-    let mut list = col().key("log-list").w_full().px(24.0).pb(12.0).gap(2.0);
+    let mut list = col().key("log-list").w_full().px(edge).pb(12.0).gap(2.0);
     let shown: Vec<&crate::notes::Note> = s.notes.iter().filter(|n| s.log_tech || n.level != Level::Tech).collect();
     let skip = shown.len().saturating_sub(300);
     if shown.is_empty() {
@@ -594,7 +718,8 @@ fn log_drawer(s: &State, open_h: f32) -> El {
         if n.level.important() {
             r = r.fill(level_color(n.level).alpha(0.16));
         }
-        if s.log_tech && n.level != Level::Tech && !n.tech.is_empty() {
+        // The technical line next to the plain one needs width.
+        if s.log_tech && !v && n.level != Level::Tech && !n.tech.is_empty() {
             r = r.child(text(n.tech.clone()).font(mono(10.0, 400.0)).color(paper().alpha(0.35)).truncate().w(260.0));
         }
         list = list.child(r);
@@ -640,23 +765,35 @@ fn mono_w(s: &str, size: f32) -> f32 {
     s.chars().count() as f32 * size * 0.6
 }
 
-/// The title, moving right to left in a loop when it does not fit (as players do).
+/// Points a second that a moving title goes.
+const TICKER_SPEED: f32 = 34.0;
+/// A moving title waits at its start for the first part of each loop, so it can be read.
+const TICKER_HOLD: f32 = 0.2;
+const TICKER_EASE: Easing = Easing::Piecewise(&[[0.0, 0.0], [TICKER_HOLD, 0.0], [1.0, 1.0]]);
+
+/// The title, moving right to left in a loop when it does not fit (as players do). `struck`
+/// draws a line through it. The renderer moves it, so the screen is not built again for each
+/// step, and a title that fits does not move.
 #[allow(clippy::too_many_arguments)]
-fn ticker(key: &str, title: &str, w: f32, size: f32, weight: f32, color: Color, now: f64) -> El {
+fn ticker(key: &str, title: &str, w: f32, size: f32, weight: f32, color: Color, struck: bool) -> El {
+    let strike = |e: El, len: usize| if struck { e.strike(0, len, Some(muted())) } else { e };
     let tw = mono_w(title, size);
     if tw <= w {
-        return text(title.to_string()).key(key).font(mono(size, weight)).color(color).w(w).truncate();
+        return strike(text(title.to_string()), title.len()).key(key).font(mono(size, weight)).color(color).w(w).truncate();
     }
     let gap = "   ·   ";
     let cycle = mono_w(&format!("{title}{gap}"), size);
-    let x = -((now * 38.0) as f32 % cycle);
+    let full = cycle * 2.0 + 4.0;
+    let secs = f64::from(cycle / TICKER_SPEED / (1.0 - TICKER_HOLD));
+    let twice = format!("{title}{gap}{title}{gap}");
     row().key(key).w(w).h(size * 1.5).clip_rounded(0.0).center_y()
-        .child(text(format!("{title}{gap}{title}{gap}")).font(mono(size, weight)).color(color).w(cycle * 2.0 + 4.0).offset(x, 0.0))
+        .child(strike(text(twice.clone()), twice.len()).font(mono(size, weight)).color(color).w(full)
+            .looping(LoopSpec::slide(secs, [0.0, 0.0], [-cycle / full, 0.0]).easing(TICKER_EASE)))
 }
 
 /// The small player in the footer: what plays, from any screen of the run, with pause and a
 /// live line. A press on the title opens its details.
-fn now_playing(s: &State) -> El {
+fn now_playing(s: &State, title_w: f32) -> El {
     let st = s.media.status();
     if st.path.is_empty() || !st.error.is_empty() {
         return el().key("now-playing");
@@ -674,7 +811,7 @@ fn now_playing(s: &State) -> El {
             })
             .child(text(if on { "❚❚" } else { "▶" }).font(mono(if on { 9.0 } else { 11.0 }, 600.0)).color(paper())))
         .child(if on { speaker(14.0, ink()) } else { el().size(14.0, 14.0) })
-        .child(ticker("np-title", &title, 190.0, 11.5, 600.0, ink(), s.now).cursor(Cursor::Pointer).role("button").label(l.t("Show what plays", "Mostrar lo que suena"))
+        .child(ticker("np-title", &title, title_w, 11.5, 600.0, ink(), false).cursor(Cursor::Pointer).role("button").label(l.t("Show what plays", "Mostrar lo que suena"))
             .on_press_tx(move |s: &mut State, tx: &mut Tx| {
                 if let Some(i) = i {
                     tx.motion_curve(Curve::tween(OPEN_SECS, EASE_OUT));
@@ -688,7 +825,7 @@ fn now_playing(s: &State) -> El {
 }
 
 /// Soulseek is quiet because of its search limit: say so, so it does not look stuck.
-fn wait_banner(s: &State, quiet: f64) -> El {
+fn wait_banner(s: &State, quiet: f64, size: [f32; 2]) -> El {
     let l = s.lang;
     let msg = format!(
         "{} · {}",
@@ -698,22 +835,28 @@ fn wait_banner(s: &State, quiet: f64) -> El {
         ),
         clock(quiet)
     );
-    row().key("wait-banner").w_full().h(40.0).px(14.0).gap(12.0).center_y().border(2.0, ink()).fill(paper())
-        .transition(Transition::offset(0.0, -10.0).combined(Transition::opacity()))
-        .child(el().size(9.0, 9.0).radius(5.0).fill(ink()).cycle(BLINK))
-        .child(text(msg).key("wait-msg").font(mono(12.0, 600.0)).color(ink()).truncate().grow(1.0).min_w(0.0))
+    let dot = el().size(9.0, 9.0).radius(5.0).fill(ink()).cycle(BLINK);
+    let msg = text(msg).key("wait-msg").font(mono(12.0, 600.0)).color(ink());
+    let b = if vertical(size) {
+        wrap_banner(Some(dot), msg, vec![], false).key("wait-banner")
+    } else {
+        row().key("wait-banner").w_full().h(40.0).px(14.0).gap(12.0).center_y().child(dot).child(msg.truncate().grow(1.0).min_w(0.0))
+    };
+    b.border(2.0, ink()).fill(paper()).transition(Transition::offset(0.0, -10.0).combined(Transition::opacity()))
 }
 
-/// Tracks in rows, left to right. Under each row is a band that opens to show the details of
-/// a track in that row.
-fn track_grid(s: &State, width: f32) -> El {
+/// Tracks in rows, left to right (a narrow window: a list, one track in each row). Under each
+/// row is a band that opens to show the details of a track in that row.
+fn track_grid(s: &State, width: f32, list: bool) -> El {
     let n = s.tracks.len();
     if n == 0 {
         return col().key("tracks").w_full().grow(1.0).center()
             .child(text(s.lang.t("READING THE TRACK LIST…", "LEYENDO LA LISTA…")).font(mono(13.0, 600.0)).color(muted()).cycle(BLINK));
     }
-    let cols = ((width / 250.0).floor() as usize).clamp(1, 6);
+    let cols = if list { 1 } else { ((width / 250.0).floor() as usize).clamp(1, 6) };
     let cw = width / cols as f32;
+    // The space between columns. A list has no columns.
+    let pr = if list { 0.0 } else { 10.0 };
     let mut grid = col().key("track-rows").w_full().gap(2.0);
     for r in 0..n.div_ceil(cols) {
         let mut line = row().key(format!("row-{r}")).w_full();
@@ -723,9 +866,9 @@ fn track_grid(s: &State, width: f32) -> El {
             if s.open.as_deref() == Some(key.as_str()) {
                 open = Some(key);
             }
-            line = line.child(el().key(format!("slot-{i}")).w(cw).pr(10.0).child(cell(s, i, &s.tracks[i], s.open.as_deref() == Some(format!("c{i}").as_str()), cw - 10.0)));
+            line = line.child(el().key(format!("slot-{i}")).w(cw).pr(pr).child(cell(s, i, &s.tracks[i], s.open.as_deref() == Some(format!("c{i}").as_str()), cw - pr, list)));
         }
-        grid = grid.child(line).child(band(s, format!("band-{r}"), open, width - 10.0));
+        grid = grid.child(line).child(band(s, format!("band-{r}"), open, width - pr));
     }
     col().key("tracks").w_full().grow(1.0).min_h(0.0).pb(10.0).scroll(ScrollSpec { stick_bottom: false }).child(grid)
 }
@@ -742,7 +885,7 @@ fn open_on_press(key: String) -> impl Fn(&mut State, &mut Tx) + 'static {
     }
 }
 
-fn cell(s: &State, i: usize, t: &Track, open: bool, width: f32) -> El {
+fn cell(s: &State, i: usize, t: &Track, open: bool, width: f32, list: bool) -> El {
     let (l, manual) = (s.lang, s.manual);
     let title = t.title.to_uppercase();
     // This track plays now: a speaker, the title moving, and the live line behind it.
@@ -769,12 +912,39 @@ fn cell(s: &State, i: usize, t: &Track, open: bool, width: f32) -> El {
     if t.state == TState::Missing {
         label = label.strike(0, title.len(), Some(muted()));
     }
-    if sounding {
+    // The AGAIN and SKIP buttons of a track that is already in the folder.
+    let (again, skip) = (l.t("AGAIN", "DE NUEVO"), l.t("SKIP", "SALTEAR"));
+    // A list: the title moves when it does not fit, and the artist is next to it when there is room.
+    let mut artist = None;
+    let mut chip_w = None;
+    if list {
+        let mini_w = |label: &str| mono_w(label, 10.0) + 12.0 + 4.0 + 3.0;
+        let buttons = if t.state == TState::Have { mini_w(again) + mini_w(skip) } else { 0.0 };
+        // With room for the artist, the chip has a column of its own, so the artists are in line.
+        // The buttons go in that column; what they need more comes from the artist.
+        const CHIP_COL: f32 = 86.0;
+        let wide = width >= 560.0;
+        // The padding, the number and the chip take the rest.
+        let free = width - 12.0 - 36.0 - if wide { CHIP_COL } else { mono_w(&chip, 11.0) + 6.0 } - 8.0;
+        let artist_col = if wide { (free * 0.32).min(260.0) } else { 0.0 };
+        let title_w = (free - if wide { artist_col + 14.0 } else { buttons }).max(40.0);
+        let artist_w = artist_col - (buttons - CHIP_COL).max(0.0);
+        if wide {
+            chip_w = Some((CHIP_COL - buttons).max(0.0));
+        }
+        label = ticker("title", &title, title_w, 12.5, 600.0, fg, t.state == TState::Missing);
+        if artist_w > 0.0 {
+            artist = Some(text(t.artist.to_uppercase()).key("artist").font(mono(11.0, 600.0)).color(fg.alpha(0.8)).w(artist_w).ml(14.0).truncate());
+        }
+    } else if sounding {
         // Room for the number, the speaker and the chip.
         let w = (width - 12.0 - 36.0 - 20.0 - mono_w(&chip, 11.0) - 8.0 - 10.0).max(40.0);
-        label = row().w(w).mr(16.0).child(ticker("title", &title, w, 12.5, 600.0, fg, s.now));
+        label = row().w(w).mr(16.0).child(ticker("title", &title, w, 12.5, 600.0, fg, false));
     }
     let mut chip_el = text(chip).font(mono(11.0, 600.0)).color(fg).ml(8.0);
+    if let Some(w) = chip_w {
+        chip_el = chip_el.w(w).align(Align::End).truncate();
+    }
     if choosing || matches!(t.state, TState::Searching | TState::Failed | TState::YtSearch | TState::YtDownload) {
         chip_el = chip_el.cycle(BLINK);
     }
@@ -813,8 +983,11 @@ fn cell(s: &State, i: usize, t: &Track, open: bool, width: f32) -> El {
         } else {
             text(format!("{:>2}.", i + 1)).key("num").font(mono(12.0, 500.0)).color(fg).w(36.0)
         })
-        .child(label.key("title"))
-        .child(chip_el.key("chip"));
+        .child(label.key("title"));
+    if let Some(a) = artist {
+        r = r.child(a);
+    }
+    r = r.child(chip_el.key("chip"));
     if t.state == TState::Have {
         // The question, next to the song.
         let mini = |key: &str, label: &'static str, dark: bool| {
@@ -823,8 +996,8 @@ fn cell(s: &State, i: usize, t: &Track, open: bool, width: f32) -> El {
                 .hover(red())
                 .child(text(label).font(mono(10.0, 600.0)).color(fg))
         };
-        r = r.child(mini("again", l.t("AGAIN", "DE NUEVO"), false).on_press(move |s: &mut State| s.decide(i, true)))
-            .child(mini("skip", l.t("SKIP", "SALTEAR"), true).on_press(move |s: &mut State| s.decide(i, false)));
+        r = r.child(mini("again", again, false).on_press(move |s: &mut State| s.decide(i, true)))
+            .child(mini("skip", skip, true).on_press(move |s: &mut State| s.decide(i, false)));
     }
     r
 }
@@ -835,8 +1008,81 @@ const PANEL_H: f32 = 236.0;
 /// The panel of a track with nothing to show yet (no file, no peer): just the names.
 const PANEL_SMALL_H: f32 = 118.0;
 
-fn panel_h(d: &Detail) -> f32 {
-    if d.path.is_empty() && d.peer.is_empty() && d.size == 0 && !d.moved && d.source.is_empty() { PANEL_SMALL_H } else { PANEL_H }
+/// A band narrower than this has the compact panel and the compact file rows.
+const COMPACT_W: f32 = 750.0;
+/// The compact panel: its padding, its cover, a line of facts, the player and the links.
+const C_PAD: f32 = 14.0;
+const C_COVER: f32 = 56.0;
+const C_FACT_H: f32 = 32.0;
+const C_PLAYER_H: f32 = 46.0;
+const C_LINKS_H: f32 = 16.0;
+const C_GAP: f32 = 10.0;
+
+fn panel_small(d: &Detail) -> bool {
+    d.path.is_empty() && d.peer.is_empty() && d.size == 0 && !d.moved && d.source.is_empty()
+}
+
+fn panel_h(l: Lang, d: &Detail, width: f32) -> f32 {
+    if width >= COMPACT_W {
+        return if panel_small(d) { PANEL_SMALL_H } else { PANEL_H };
+    }
+    let head = C_PAD * 2.0 + C_COVER;
+    if panel_small(d) {
+        return head;
+    }
+    let lines = fact_lines(&facts_of(l, d), width - C_PAD * 2.0).len() as f32;
+    head + if lines > 0.0 { C_GAP + lines * C_FACT_H + (lines - 1.0) * 6.0 } else { 0.0 } + C_GAP + C_PLAYER_H + if has_links(d) { C_GAP + C_LINKS_H } else { 0.0 }
+}
+
+/// The panel has a link to the folder or to YouTube.
+fn has_links(d: &Detail) -> bool {
+    (!d.path.is_empty() && !d.path.starts_with("demo://") && !d.preview) || !d.url.is_empty()
+}
+
+/// What is known about a file: where it came from, its quality, how fast it came.
+fn facts_of(l: Lang, d: &Detail) -> Vec<(&'static str, String)> {
+    let source = match d.source.as_str() {
+        "soulseek" => "SOULSEEK",
+        "youtube" => "YOUTUBE MUSIC",
+        _ => "",
+    };
+    let mut out = vec![(l.t("SOURCE", "FUENTE"), source.to_string())];
+    if d.source == "soulseek" {
+        out.push((l.t("FROM", "DE"), d.peer.to_uppercase()));
+    }
+    out.push((l.t("QUALITY", "CALIDAD"), if d.bitrate > 0 { format!("{} KBPS", d.bitrate) } else { String::new() }));
+    out.push((l.t("SIZE", "TAMAÑO"), if d.size > 0 { fmt_size(d.size) } else { String::new() }));
+    out.push((l.t("AVG SPEED", "VEL. MEDIA"), if d.speed() > 0.0 { fmt_speed(d.speed() as f32) } else { String::new() }));
+    out.push((l.t("TOOK", "TARDÓ"), if d.took() > 0.0 { clock(d.took()) } else { String::new() }));
+    out.retain(|(_, v)| !v.is_empty());
+    out
+}
+
+const FACT_GAP: f32 = 22.0;
+
+/// The facts in lines that fit `width`. The compact panel puts them in lines itself, so its
+/// height is known before the layout.
+fn fact_lines<'a>(facts: &'a [(&'static str, String)], width: f32) -> Vec<&'a [(&'static str, String)]> {
+    let (mut lines, mut start, mut x) = (Vec::new(), 0, 0.0);
+    for (k, (label, value)) in facts.iter().enumerate() {
+        let w = mono_w(label, 10.0).max(mono_w(value, 13.0));
+        if k > start && x + FACT_GAP + w > width {
+            lines.push(&facts[start..k]);
+            (start, x) = (k, w);
+        } else {
+            x += w + if k > start { FACT_GAP } else { 0.0 };
+        }
+    }
+    if start < facts.len() {
+        lines.push(&facts[start..]);
+    }
+    lines
+}
+
+fn fact(label: &str, value: &str) -> El {
+    col().key(format!("fact-{label}")).gap(3.0)
+        .child(text(label.to_string()).font(mono(10.0, 600.0)).color(paper().alpha(0.55)))
+        .child(text(value.to_string()).font(mono(13.0, 600.0)).color(paper()))
 }
 
 /// The band under a row: closed (no height), or open with the details of `open`.
@@ -846,10 +1092,10 @@ fn band(s: &State, key: String, open: Option<String>, width: f32) -> El {
     let files = detail.as_ref().and_then(|(k, _)| {
         let i = k.strip_prefix('c')?.parse::<usize>().ok()?;
         let t = s.tracks.get(i)?;
-        (t.in_run || !t.cands.is_empty()).then(|| cand_list(s, i, t))
+        (t.in_run || !t.cands.is_empty()).then(|| cand_list(s, i, t, width))
     });
     let files_h = files.as_ref().map_or(0.0, |(_, h)| *h);
-    let mut b = el().key(key).w_full().h(detail.as_ref().map_or(0.0, |(_, d)| panel_h(d) + files_h + 10.0)).clip_rounded(0.0).motion(Spring::new(OPEN_SECS, 0.0));
+    let mut b = el().key(key).w_full().h(detail.as_ref().map_or(0.0, |(_, d)| panel_h(s.lang, d, width) + files_h + 10.0)).clip_rounded(0.0).motion(Spring::new(OPEN_SECS, 0.0));
     if let Some((k, d)) = detail {
         let mut c = col().key(format!("open-{k}")).w_full().child(detail_panel(s, &k, &d, width));
         if let Some((f, _)) = files {
@@ -863,6 +1109,8 @@ fn band(s: &State, key: String, open: Option<String>, width: f32) -> El {
 /// Rows of files shown at most.
 const CAND_ROWS: usize = 8;
 const CAND_ROW_H: f32 = 30.0;
+/// A file in a narrow band: three short lines.
+const CAND_ROW_COMPACT_H: f32 = 62.0;
 
 /// "FLAC 16/44.1", "MP3 320", "M4A 256".
 fn format_label(c: &crate::backend::Cand) -> String {
@@ -887,8 +1135,10 @@ fn fmt_khz(hz: u32) -> String {
 
 /// The Soulseek files of track `i`: what tells if it is the right song (length, name) and if it
 /// comes fast (free slot or queue, speed, time). Click one to download it. Returns the height.
-fn cand_list(s: &State, i: usize, t: &Track) -> (El, f32) {
+fn cand_list(s: &State, i: usize, t: &Track, width: f32) -> (El, f32) {
     let l = s.lang;
+    let compact = width < COMPACT_W;
+    let px = if compact { 12.0 } else { 18.0 };
     let light = paper().alpha(0.55);
     let can_pick = t.in_run && !matches!(t.state, TState::Done | TState::Missing | TState::Failed | TState::YtSearch | TState::YtDownload);
     let head_text = if t.cands.is_empty() {
@@ -901,22 +1151,31 @@ fn cand_list(s: &State, i: usize, t: &Track) -> (El, f32) {
             Lang::Es => format!("{n} ARCHIVO{} EN SOULSEEK, EL MEJOR PRIMERO{more}", if n == 1 { "" } else { "S" }),
         }
     };
-    let mut head = row().key("cands-head").w_full().h(28.0).gap(14.0).center_y()
-        .child(text(head_text).font(mono(11.0, 600.0)).color(light).grow(1.0).min_w(0.0).truncate());
-    if can_pick && s.settings.fallback {
-        head = head.child(text(l.t("USE YOUTUBE MUSIC →", "USAR YOUTUBE MUSIC →")).key("cand-yt").font(mono(11.0, 600.0)).color(paper()).cursor(Cursor::Pointer).role("button")
+    let yt = can_pick && s.settings.fallback;
+    let yt_label = l.t("USE YOUTUBE MUSIC →", "USAR YOUTUBE MUSIC →");
+    let head_el = if compact {
+        // The text moves when it does not fit next to the YouTube link.
+        ticker("cands-title", &head_text, (width - px * 2.0 - if yt { mono_w(yt_label, 11.0) + 14.0 } else { 0.0 }).max(60.0), 11.0, 600.0, light, false)
+    } else {
+        text(head_text).font(mono(11.0, 600.0)).color(light).truncate()
+    };
+    let mut head = row().key("cands-head").w_full().h(28.0).gap(14.0).center_y().child(head_el.grow(1.0).min_w(0.0));
+    if yt {
+        head = head.child(text(yt_label).key("cand-yt").font(mono(11.0, 600.0)).color(paper()).cursor(Cursor::Pointer).role("button")
             .on_press(move |s: &mut State| s.pick(i, None)));
     }
-    let mut list = col().key(format!("cands-{i}")).w_full().px(18.0).pb(12.0).fill(ink()).transition(Transition::none()).instant_changes().child(head);
+    let mut list = col().key(format!("cands-{i}")).w_full().px(px).pb(12.0).fill(ink()).transition(Transition::none()).instant_changes().child(head);
     let rows = t.cands.len().min(CAND_ROWS);
     for (k, c) in t.cands.iter().take(CAND_ROWS).enumerate() {
-        list = list.child(cand_row(s, i, t, k, c, can_pick));
+        list = list.child(cand_row(s, i, t, k, c, can_pick, if compact { Some(width - px * 2.0) } else { None }));
     }
-    let h = 28.0 + rows as f32 * CAND_ROW_H + 12.0;
+    let h = 28.0 + rows as f32 * if compact { CAND_ROW_COMPACT_H } else { CAND_ROW_H } + 12.0;
     (list, h)
 }
 
-fn cand_row(s: &State, i: usize, t: &Track, k: usize, c: &crate::backend::Cand, can_pick: bool) -> El {
+/// `compact` is the width of the row in a narrow band, where it has three lines.
+#[allow(clippy::too_many_arguments)]
+fn cand_row(s: &State, i: usize, t: &Track, k: usize, c: &crate::backend::Cand, can_pick: bool, compact: Option<f32>) -> El {
     let l = s.lang;
     let current = t.cand == Some(c.id);
     let green = hex("#5fdcb4").unwrap_or(Color::WHITE);
@@ -935,22 +1194,55 @@ fn cand_row(s: &State, i: usize, t: &Track, k: usize, c: &crate::backend::Cand, 
     let len_color = if c.duration > 0 && t.duration > 0 && (c.duration as i64 - t.duration as i64).abs() > 5 { red() } else { fg };
     let wait = if c.free { l.t("FREE NOW", "LIBRE YA").to_string() } else { format!("{} {}", l.t("QUEUE", "COLA"), c.queue) };
     let eta = if c.eta > 0 { format!("~{}", clock(c.eta as f64)) } else { String::new() };
-    let mut r = row().key(format!("cand-{}", c.id)).w_full().h(CAND_ROW_H).gap(12.0).center_y().px(6.0)
-        .child(el().size(8.0, 8.0).radius(4.0).fill(dot))
-        .child(cell_text("fmt", format_label(c), 92.0, fg))
-        .child(cell_text("size", fmt_size(c.size), 66.0, fg))
-        .child(cell_text("len", len, 92.0, len_color))
-        .child(cell_text("wait", wait, 86.0, if c.free { fg } else { yellow() }))
-        .child(cell_text("speed", if c.speed > 0 { fmt_speed(c.speed as f32) } else { "—".into() }, 78.0, fg))
-        .child(cell_text("eta", eta, 52.0, dim))
-        .child(text(c.user.to_uppercase()).key("user").font(mono(11.5, 600.0)).color(fg).w(130.0).truncate())
-        .child(text(if c.folder.is_empty() { c.file.clone() } else { format!("{}  ·  {}", c.file, c.folder) }).key("file").font(mono(11.0, 400.0)).color(dim).truncate().grow(1.0).min_w(0.0));
-    if c.known && !c.failed {
-        // It sent good files before (peer memory).
-        r = r.child(row().px(5.0).py(1.0).border(1.0, green).child(text(l.t("KNOWN", "CONOCIDO")).font(mono(10.0, 600.0)).color(green)));
-    }
-    if k == 0 && !c.failed {
-        r = r.child(row().px(5.0).py(1.0).fill(green).child(text(l.t("BEST", "MEJOR")).font(mono(10.0, 600.0)).color(ink())));
+    let speed = if c.speed > 0 { fmt_speed(c.speed as f32) } else { "—".into() };
+    let file = if c.folder.is_empty() { c.file.clone() } else { format!("{}  ·  {}", c.file, c.folder) };
+    // It sent good files before (peer memory).
+    let known = (c.known && !c.failed).then(|| row().px(5.0).py(1.0).border(1.0, green).child(text(l.t("KNOWN", "CONOCIDO")).font(mono(10.0, 600.0)).color(green)));
+    let best = (k == 0 && !c.failed).then(|| row().px(5.0).py(1.0).fill(green).child(text(l.t("BEST", "MEJOR")).font(mono(10.0, 600.0)).color(ink())));
+    let mut r = row().key(format!("cand-{}", c.id)).w_full().px(6.0);
+    // The lines of a compact row; the action goes at the end of the first one.
+    let mut top = None;
+    let mut rest = Vec::new();
+    if let Some(w) = compact {
+        // 1: is it the song (format, length). 2: does it come fast. 3: who has it, and the file name.
+        let mut first = row().w_full().h(20.0).gap(10.0).center_y()
+            .child(el().size(8.0, 8.0).radius(4.0).fill(dot))
+            .child(text(format_label(c)).key("fmt").font(mono(11.5, 600.0)).color(fg))
+            .child(text(len).key("len").font(mono(11.5, 600.0)).color(len_color))
+            .child(el().grow(1.0));
+        if let Some(b) = best {
+            first = first.child(b);
+        }
+        let mut second = row().w_full().h(16.0).pl(18.0).gap(12.0).center_y()
+            .child(text(wait).key("wait").font(mono(11.0, 600.0)).color(if c.free { fg } else { yellow() }))
+            .child(text(speed).key("speed").font(mono(11.0, 600.0)).color(fg))
+            .child(text(fmt_size(c.size)).key("size").font(mono(11.0, 500.0)).color(dim))
+            .child(text(eta).key("eta").font(mono(11.0, 500.0)).color(dim).truncate().grow(1.0).min_w(0.0));
+        if let Some(b) = known {
+            second = second.child(b);
+        }
+        let third = row().w_full().h(16.0).pl(18.0).center_y()
+            .child(ticker("file", &format!("{} · {}", c.user.to_uppercase(), file), (w - 12.0 - 18.0).max(60.0), 11.0, 400.0, dim, false));
+        r = r.h(CAND_ROW_COMPACT_H);
+        top = Some(first);
+        rest = vec![second, third];
+    } else {
+        r = r.h(CAND_ROW_H).gap(12.0).center_y()
+            .child(el().size(8.0, 8.0).radius(4.0).fill(dot))
+            .child(cell_text("fmt", format_label(c), 92.0, fg))
+            .child(cell_text("size", fmt_size(c.size), 66.0, fg))
+            .child(cell_text("len", len, 92.0, len_color))
+            .child(cell_text("wait", wait, 86.0, if c.free { fg } else { yellow() }))
+            .child(cell_text("speed", speed, 78.0, fg))
+            .child(cell_text("eta", eta, 52.0, dim))
+            .child(text(c.user.to_uppercase()).key("user").font(mono(11.5, 600.0)).color(fg).w(130.0).truncate())
+            .child(text(file).key("file").font(mono(11.0, 400.0)).color(dim).truncate().grow(1.0).min_w(0.0));
+        if let Some(b) = known {
+            r = r.child(b);
+        }
+        if let Some(b) = best {
+            r = r.child(b);
+        }
     }
     let action = if current {
         let label = match t.state {
@@ -966,7 +1258,16 @@ fn cand_row(s: &State, i: usize, t: &Track, k: usize, c: &crate::backend::Cand, 
     } else {
         el().key("act")
     };
-    r = r.child(action);
+    r = match top {
+        Some(first) => {
+            let mut lines = col().w_full().h_full().gap(2.0).justify_center().child(first.child(action));
+            for x in rest {
+                lines = lines.child(x);
+            }
+            r.child(lines)
+        }
+        None => r.child(action),
+    };
     if current {
         r = r.fill(paper().alpha(0.12));
     }
@@ -981,10 +1282,12 @@ fn cand_row(s: &State, i: usize, t: &Track, k: usize, c: &crate::backend::Cand, 
 fn detail_panel(s: &State, key: &str, d: &Detail, width: f32) -> El {
     let l = s.lang;
     let light = paper().alpha(0.55);
+    let compact = width < COMPACT_W;
 
     // The cover, or a block in the stripe colour with the first letter.
-    let ph = panel_h(d);
-    let mut cover = el().key("cover").size(ph - 36.0, ph - 36.0).border(2.0, paper()).clip_rounded(0.0);
+    let ph = panel_h(l, d, width);
+    let side = if compact { C_COVER } else { ph - 36.0 };
+    let mut cover = el().key("cover").size(side, side).border(2.0, paper()).clip_rounded(0.0);
     let pic = if d.path.is_empty() && d.cover.is_empty() { Cover::None } else { s.media.cover(&d.path, &d.cover) };
     cover = match pic {
         Cover::Ready(px) => cover.pixels_fit(&px, SurfaceFit::Fill),
@@ -992,34 +1295,14 @@ fn detail_panel(s: &State, key: &str, d: &Detail, width: f32) -> El {
         Cover::None => {
             let i = d.title.bytes().map(|b| b as usize).sum::<usize>();
             let letter: String = d.title.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "?".into());
-            cover.fill(stripe(i)).center().child(text(letter).font(display(if ph < PANEL_H { 60.0 } else { 120.0 })).color(ink()))
+            cover.fill(stripe(i)).center().child(text(letter).font(display(if compact { 34.0 } else if ph < PANEL_H { 60.0 } else { 120.0 })).color(ink()))
         }
     };
 
-    let mut fact_list: Vec<El> = Vec::new();
-    let mut fact = |label: &str, value: String| {
-        if !value.is_empty() {
-            fact_list.push(col().key(format!("fact-{label}")).gap(3.0)
-                .child(text(label.to_string()).font(mono(10.0, 600.0)).color(light))
-                .child(text(value).font(mono(13.0, 600.0)).color(paper())));
-        }
-    };
-    let source = match d.source.as_str() {
-        "soulseek" => "SOULSEEK",
-        "youtube" => "YOUTUBE MUSIC",
-        _ => "",
-    };
-    fact(l.t("SOURCE", "FUENTE"), source.into());
-    if d.source == "soulseek" {
-        fact(l.t("FROM", "DE"), d.peer.to_uppercase());
-    }
-    fact(l.t("QUALITY", "CALIDAD"), if d.bitrate > 0 { format!("{} KBPS", d.bitrate) } else { String::new() });
-    fact(l.t("SIZE", "TAMAÑO"), if d.size > 0 { fmt_size(d.size) } else { String::new() });
-    fact(l.t("AVG SPEED", "VEL. MEDIA"), if d.speed() > 0.0 { fmt_speed(d.speed() as f32) } else { String::new() });
-    fact(l.t("TOOK", "TARDÓ"), if d.took() > 0.0 { clock(d.took()) } else { String::new() });
+    let all_facts = facts_of(l, d);
     let mut facts = row().key("facts").gap(26.0).flex_wrap();
-    for f in fact_list {
-        facts = facts.child(f);
+    for (label, value) in &all_facts {
+        facts = facts.child(fact(label, value));
     }
 
     let sub = [d.artist.clone(), d.album.clone()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
@@ -1054,6 +1337,38 @@ fn detail_panel(s: &State, key: &str, d: &Detail, width: f32) -> El {
         player(s, &d.path, d.duration as f64, width)
     };
 
+    if compact {
+        // A column: the cover and the names, the facts in lines, the player, the links.
+        let status = row().px(6.0).py(2.0).fill(if d.bad { red() } else { yellow() })
+            .child(text(d.status.clone()).font(mono(10.0, 600.0)).color(ink()));
+        let names = col().key("names").grow(1.0).min_w(0.0).h(C_COVER).justify_between()
+            .child(text(d.title.to_uppercase()).font(display(26.0)).color(paper()).truncate().w_full())
+            .child(row().w_full().gap(8.0).center_y()
+                .child(status)
+                .child(text(sub.to_uppercase()).font(mono(11.0, 500.0)).color(light).truncate().grow(1.0).min_w(0.0)));
+        let mut c = col().key(format!("panel-{key}")).w_full().h(ph).padding(C_PAD).gap(C_GAP).fill(ink())
+            .transition(Transition::none())
+            .instant_changes()
+            .child(row().w_full().h(C_COVER).gap(12.0).child(cover).child(names));
+        if panel_small(d) {
+            return c;
+        }
+        let lines = fact_lines(&all_facts, width - C_PAD * 2.0);
+        if !lines.is_empty() {
+            let mut block = col().key("facts").w_full().gap(6.0);
+            for line in lines {
+                let mut r = row().h(C_FACT_H).gap(FACT_GAP);
+                for (label, value) in line {
+                    r = r.child(fact(label, value));
+                }
+                block = block.child(r);
+            }
+            c = c.child(block);
+        }
+        let slot = if d.path.is_empty() { player_el.w_full().wrap().max_lines(3) } else { player_el };
+        c = c.child(row().w_full().h(C_PLAYER_H).center_y().child(slot));
+        return if has_links(d) { c.child(links.h(C_LINKS_H)) } else { c };
+    }
     let small = ph < PANEL_H;
     let player_el = if small { el().key("no-player") } else { player_el };
     row().key(format!("panel-{key}")).w_full().h(ph).padding(18.0).gap(22.0).fill(ink())
@@ -1083,7 +1398,9 @@ pub fn track_len(s: &State, path: &str, spotify: f64) -> f64 {
 }
 
 /// Play / pause, the time, and a waveform to scrub through.
-fn player(s: &State, path: &str, spotify: f64, _width: f32) -> El {
+fn player(s: &State, path: &str, spotify: f64, width: f32) -> El {
+    // In a narrow band the times go under the waveform, and the waveform has fewer bars.
+    let compact = width < COMPACT_W;
     let st = s.media.status();
     let mine = st.path == path;
     // A preview: the file is still downloading. Only the part on disk plays.
@@ -1108,7 +1425,8 @@ fn player(s: &State, path: &str, spotify: f64, _width: f32) -> El {
     };
     let playing = mine && (st.playing || st.buffering);
     let p = path.to_string();
-    let button = row().key("play").size(46.0, 46.0).radius(23.0).center().fill(paper()).cursor(Cursor::Pointer).role("button")
+    let bs = if compact { 40.0 } else { 46.0 };
+    let button = row().key("play").size(bs, bs).radius(bs / 2.0).center().fill(paper()).cursor(Cursor::Pointer).role("button")
         .label(if playing { "Pause" } else { "Play" })
         .hover(red())
         .press_scale(0.94)
@@ -1121,14 +1439,20 @@ fn player(s: &State, path: &str, spotify: f64, _width: f32) -> El {
         })
         .child(text(if playing { "❚❚" } else { "▶" }).font(mono(if playing { 14.0 } else { 18.0 }, 600.0)).color(ink()));
 
-    let mut bars = row().key("wave").h(52.0).grow(1.0).min_w(0.0).gap(2.0).items_center().cursor(Cursor::Pointer);
+    let wave_h = if compact { 30.0 } else { 52.0 };
+    let mut bars = row().key("wave").h(wave_h).grow(1.0).min_w(0.0).gap(2.0).items_center().cursor(Cursor::Pointer);
     match s.media.wave(path) {
         Wave::Ready(peaks, _) => {
-            for (k, v) in peaks.iter().enumerate() {
-                let x = (k as f32 + 0.5) / peaks.len() as f32;
+            // A bar and its gap need 4 points: in a narrow band, some bars become one.
+            let room = if compact { ((width - C_PAD * 2.0 - bs - 12.0) / 4.0).max(8.0) as usize } else { peaks.len() };
+            let step = peaks.len().div_ceil(room.max(1)).max(1);
+            let n = peaks.len().div_ceil(step);
+            for (k, group) in peaks.chunks(step).enumerate() {
+                let v = group.iter().copied().fold(0.0f32, f32::max);
+                let x = (k as f32 + 0.5) / n as f32;
                 let on = x <= frac;
                 // Not downloaded yet: a low, faint line.
-                let (h, color) = if x > have { (3.0, paper().alpha(0.14)) } else { (4.0 + v * 46.0, if on { red() } else { paper().alpha(0.4) }) };
+                let (h, color) = if x > have { (3.0, paper().alpha(0.14)) } else { (4.0 + v * (wave_h - 6.0), if on { red() } else { paper().alpha(0.4) }) };
                 bars = bars.child(el().key(format!("b{k}")).grow(1.0).h(h).radius(1.0).fill(color));
             }
         }
@@ -1168,6 +1492,26 @@ fn player(s: &State, path: &str, spotify: f64, _width: f32) -> El {
             }
         }
     });
+    if compact {
+        // The note (an error, or how much of a preview is ready) goes between the two times.
+        let l = s.lang;
+        let note = if mine && !st.error.is_empty() {
+            text(st.error.to_uppercase()).font(mono(10.0, 600.0)).color(red())
+        } else if let Some(rd) = ready {
+            let note = if mine && st.buffering { l.t("WAITING FOR MORE…", "ESPERANDO MÁS…").to_string() } else { format!("{} {}", clock(rd), l.t("READY", "LISTO")) };
+            text(note).key("ready").font(mono(10.0, 600.0)).color(yellow())
+        } else {
+            text("")
+        };
+        return row().key("player").w_full().gap(12.0).center_y()
+            .child(button)
+            .child(col().grow(1.0).min_w(0.0).gap(2.0)
+                .child(row().w_full().child(bars))
+                .child(row().w_full().gap(8.0).center_y()
+                    .child(text(clock(pos)).key("pos").font(mono(10.0, 600.0)).color(paper()))
+                    .child(note.align(Align::Center).truncate().grow(1.0).min_w(0.0))
+                    .child(text(clock(len)).key("len").font(mono(10.0, 600.0)).color(paper()))));
+    }
     let mut r = row().key("player").w_full().gap(14.0).center_y()
         .child(button)
         .child(text(clock(pos)).key("pos").font(mono(12.0, 600.0)).color(paper()).w(48.0))
@@ -1205,6 +1549,8 @@ pub fn reveal(path: &str) {
 
 fn poster(s: &State, size: [f32; 2]) -> El {
     let l = s.lang;
+    let v = vertical(size);
+    let edge = if v { 16.0 } else { 24.0 };
     let n = s.tracks.len().max(1);
     let has_history = s.history.sessions.iter().any(|h| h.id != s.session_id);
     // With a history, leave room to see where it starts.
@@ -1227,7 +1573,7 @@ fn poster(s: &State, size: [f32; 2]) -> El {
         }
         let key = format!("c{i}");
         let fill = if missing { c("#bdbdbb") } else if had { paper() } else { stripe(i) };
-        let mut row_el = row().key(format!("p{i}")).w_full().h(h).px(28.0).gap(14.0).center_y().clip_rounded(0.0)
+        let mut row_el = row().key(format!("p{i}")).w_full().h(h).px(if v { 16.0 } else { 28.0 }).gap(14.0).center_y().clip_rounded(0.0)
             .fill(fill)
             .cursor(Cursor::Pointer).role("button").label(format!("{} details", t.title))
             .on_press_tx(open_on_press(key.clone()))
@@ -1268,15 +1614,20 @@ fn poster(s: &State, size: [f32; 2]) -> El {
     if missing > 0 {
         stats += &format!(" · {missing} {}", if s.stopped_early { l.t("NOT DOWNLOADED (STOPPED)", "SIN DESCARGAR (FRENADO)") } else { l.t("MISSING", "FALTAN") });
     }
-    let top = row().key("poster-top").w_full().h(54.0).px(24.0).center_y().justify_between()
+    let top = row().key("poster-top").w_full().h(54.0).px(edge).gap(12.0).center_y().justify_between()
         .child(text(format!("{} {}", l.t("DONE.", "LISTO."), s.name.to_uppercase())).font(mono(15.0, 600.0)).color(ink()).truncate().shrink().min_w(0.0))
         .child(link_text("new-link", l.t("NEW DOWNLOAD →", "NUEVA DESCARGA →")).on_press(|s: &mut State| s.new_link()));
-    let bottom = row().key("poster-bottom").w_full().h(70.0).px(24.0).gap(20.0).center()
-        .child(button("open-folder", l.t("OPEN FOLDER →", "ABRIR CARPETA →"), true).on_press(|s: &mut State| open_folder(if s.out_dir.is_empty() { &s.settings.dir } else { &s.out_dir })))
-        .child(text(stats).key("stats").font(mono(13.0, 600.0)).color(ink()));
+    let folder = button("open-folder", l.t("OPEN FOLDER →", "ABRIR CARPETA →"), true).on_press(|s: &mut State| open_folder(if s.out_dir.is_empty() { &s.settings.dir } else { &s.out_dir }));
+    let stats = text(stats).key("stats").font(mono(13.0, 600.0)).color(ink());
+    let bottom = if v {
+        // The numbers wrap under the button.
+        col().key("poster-bottom").w_full().px(edge).py(12.0).gap(10.0).child(folder).child(stats.w_full().wrap().align(Align::Center))
+    } else {
+        row().key("poster-bottom").w_full().h(70.0).px(24.0).gap(20.0).center().child(folder).child(stats)
+    };
     let mut list = col().key("poster-list").w_full().child(stripes);
     if has_history {
-        list = list.child(history_list(s, &s.session_id, size[0]));
+        list = list.child(history_list(s, &s.session_id, size));
     }
     col().key("poster").w_full().h_full()
         .child(top)
@@ -1288,7 +1639,7 @@ fn poster(s: &State, size: [f32; 2]) -> El {
 fn history_screen(s: &State, size: [f32; 2]) -> El {
     let l = s.lang;
     let n: usize = s.history.sessions.iter().map(|h| h.tracks.iter().filter(|t| t.state == "done").count()).sum();
-    let top = row().key("history-top").w_full().h(54.0).px(24.0).center_y().justify_between()
+    let top = row().key("history-top").w_full().h(54.0).px(if vertical(size) { 16.0 } else { 24.0 }).center_y().justify_between()
         .child(text(format!("{} · {}", l.t("HISTORY", "HISTORIAL"), l.tracks(n))).font(mono(15.0, 600.0)).color(ink()))
         .child(link_text("history-back", l.t("← BACK", "← VOLVER")).on_press(|s: &mut State| {
             s.show_history = false;
@@ -1297,7 +1648,7 @@ fn history_screen(s: &State, size: [f32; 2]) -> El {
     let body = if s.history.sessions.is_empty() {
         col().w_full().grow(1.0).center().child(text(l.t("NOTHING DOWNLOADED YET", "TODAVÍA NO DESCARGASTE NADA")).font(mono(13.0, 600.0)).color(muted()))
     } else {
-        col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(history_list(s, "", size[0]))
+        col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(history_list(s, "", size))
     };
     col().key("history").w_full().h_full().child(top).child(el().w_full().h(2.0).fill(ink())).child(body)
 }
@@ -1309,25 +1660,37 @@ fn date(l: Lang, unix: f64) -> String {
 }
 
 /// Every earlier session but `except`: a divider, then each session's tracks.
-fn history_list(s: &State, except: &str, width: f32) -> El {
+fn history_list(s: &State, except: &str, size: [f32; 2]) -> El {
     let l = s.lang;
+    let (v, width) = (vertical(size), size[0]);
+    let edge = if v { 16.0 } else { 24.0 };
     let mut list = col().key("history-list").w_full().pt(26.0).pb(20.0);
     if !except.is_empty() {
-        list = list.child(row().key("divider").w_full().px(24.0).pb(18.0).gap(14.0).center_y()
+        list = list.child(row().key("divider").w_full().px(edge).pb(18.0).gap(14.0).center_y()
             .child(el().h(2.0).grow(1.0).fill(ink()))
             .child(text(l.t("HISTORY", "HISTORIAL")).font(display(30.0)).color(ink()))
             .child(el().h(2.0).grow(1.0).fill(ink())));
     }
     for sess in s.history.sessions.iter().filter(|h| h.id != except) {
         let done = sess.tracks.iter().filter(|t| t.state == "done").count();
-        list = list.child(row().key(format!("sess-{}", sess.id)).w_full().h(40.0).px(24.0).gap(12.0).center_y()
-            .child(text(sess.name.to_uppercase()).font(mono(14.0, 600.0)).color(ink()).truncate().shrink().min_w(0.0))
-            .child(text(format!("{} · {} · {done}/{}", l.kind(&sess.kind), date(l, sess.started), l.tracks(sess.tracks.len()))).font(mono(11.0, 600.0)).color(muted()))
-            .child(el().grow(1.0))
-            .child(link_text(&format!("folder-{}", sess.id), l.t("FOLDER ↗", "CARPETA ↗")).on_press({
-                let dir = sess.dir.clone();
-                move |_: &mut State| open_folder(&dir)
-            })));
+        let name = text(sess.name.to_uppercase()).font(mono(14.0, 600.0)).color(ink()).truncate();
+        let meta = text(format!("{} · {} · {done}/{}", l.kind(&sess.kind), date(l, sess.started), l.tracks(sess.tracks.len()))).font(mono(11.0, 600.0)).color(muted());
+        let folder = link_text(&format!("folder-{}", sess.id), l.t("FOLDER ↗", "CARPETA ↗")).on_press({
+            let dir = sess.dir.clone();
+            move |_: &mut State| open_folder(&dir)
+        });
+        list = list.child(if v {
+            // Two lines: the name and the folder link, then the kind, the date and the count.
+            col().key(format!("sess-{}", sess.id)).w_full().px(edge).py(6.0).gap(3.0)
+                .child(row().w_full().gap(12.0).center_y().child(name.grow(1.0).min_w(0.0)).child(folder))
+                .child(meta.truncate().w_full())
+        } else {
+            row().key(format!("sess-{}", sess.id)).w_full().h(40.0).px(24.0).gap(12.0).center_y()
+                .child(name.shrink().min_w(0.0))
+                .child(meta)
+                .child(el().grow(1.0))
+                .child(folder)
+        });
         for (j, t) in sess.tracks.iter().enumerate() {
             let key = format!("h{}:{j}", sess.id);
             let gone = t.state != "done" || !std::path::Path::new(&t.path).is_file();
@@ -1345,15 +1708,23 @@ fn history_list(s: &State, except: &str, width: f32) -> El {
             } else {
                 ""
             };
+            let mut artist = text(t.artist.to_uppercase()).font(mono(11.0, 500.0)).color(muted()).truncate().shrink().min_w(0.0);
+            if v {
+                // The title moves when it does not fit; the artist has a part of the row when there is room.
+                let free = width - edge * 2.0 - 10.0 - 12.0 * 3.0 - mono_w(note, 11.0);
+                let artist_w = if tight(size) { 0.0 } else { (free * 0.3).min(220.0) };
+                label = ticker("title", &title, (free - artist_w).max(40.0), 13.0, 600.0, if gone { muted() } else { ink() }, t.state != "done");
+                artist = if artist_w > 0.0 { artist.w(artist_w) } else { el() };
+            }
             let open = s.open.as_deref() == Some(key.as_str());
-            let mut r = row().key(format!("hrow-{key}")).w_full().h(30.0).px(24.0).gap(12.0).center_y()
+            let mut r = row().key(format!("hrow-{key}")).w_full().h(30.0).px(edge).gap(12.0).center_y()
                 .cursor(Cursor::Pointer).role("button").label(format!("{} details", t.title))
                 .on_press_tx(open_on_press(key.clone()))
                 .hover(ink().alpha(0.06))
                 // A stripe of the poster colour, gray when the file is gone.
                 .child(el().size(10.0, 18.0).fill(if gone { c("#bdbdbb") } else { stripe(j) }))
                 .child(label)
-                .child(text(t.artist.to_uppercase()).font(mono(11.0, 500.0)).color(muted()).truncate().shrink().min_w(0.0))
+                .child(artist)
                 .child(el().grow(1.0))
                 .child(text(note).font(mono(11.0, 600.0)).color(muted()));
             if open {
@@ -1373,8 +1744,22 @@ pub fn open_folder(path: &str) {
 
 // ------------------------------------------------------------------ settings
 
-fn settings_panel(s: &State) -> El {
+/// A window in the middle of the screen (settings, sign-in). In a narrow or low window it is as
+/// wide as the window lets it be, and its content scrolls.
+fn sheet(key: &str, body: El, size: [f32; 2]) -> El {
+    let frame = |e: El| e.key(key).fill(paper()).border(3.0, ink()).shadow(18.0, 0.0, ink()).on_press(|_: &mut State| {});
+    if !vertical(size) && size[1] >= 800.0 {
+        return frame(body.w(600.0).padding(28.0));
+    }
+    let pad = if tight(size) { 18.0 } else { 28.0 };
+    frame(col().w((size[0] - 24.0).min(600.0)))
+        .child(col().w_full().max_h(size[1] - 30.0).scroll(ScrollSpec { stick_bottom: false }).child(body.w_full().padding(pad)))
+}
+
+fn settings_panel(s: &State, size: [f32; 2]) -> El {
     let l = s.lang;
+    // The pairs that are side by side go one under the other.
+    let stack = tight(size);
     let label = |t: &str| text(t.to_string()).font(mono(11.0, 600.0)).color(muted());
     let field = |key: &str, edit: &rune::TextEdit| text_input(edit, mono(15.0, 500.0)).key(key).single_line().w_full().color(ink()).caret(ink(), red().alpha(0.25));
     let boxed = |e: El| row().w_full().h(42.0).px(12.0).center_y().border(2.0, ink()).fill(Color::WHITE).child(e);
@@ -1392,14 +1777,16 @@ fn settings_panel(s: &State) -> El {
         lang = lang.child(choice(format!("lang-{k}"), name, s.settings.lang == k).on_press(move |s: &mut State| s.set_lang(k)));
     }
     let fb = s.settings.fallback;
-    let panel = col().key("settings").w(600.0).padding(28.0).gap(12.0).fill(paper()).border(3.0, ink())
-        .shadow(18.0, 0.0, ink())
-        .on_press(|_: &mut State| {})
-        .child(text(l.t("SETTINGS", "AJUSTES")).font(display(54.0)).color(ink()))
+    let pair = |a: El, b: El| if stack { col().w_full().gap(12.0).child(a).child(b) } else { row().w_full().gap(28.0).child(a).child(b) };
+    let hover_label = text(l.t("PLAY A SONG WHEN THE MOUSE PASSES OVER IT", "SONAR UNA CANCIÓN CUANDO PASÁS EL MOUSE")).font(mono(14.0, 600.0)).color(ink());
+    let files_auto = choice("files-auto".into(), l.t("THE BEST ONE, BY ITSELF", "EL MEJOR, SOLO"), !s.settings.manual).on_press(|s: &mut State| s.settings.manual = false);
+    let files_manual = choice("files-manual".into(), l.t("I PICK FOR EACH SONG", "ELIJO YO EN CADA CANCIÓN"), s.settings.manual).on_press(|s: &mut State| s.settings.manual = true);
+    let panel = col().gap(12.0)
+        .child(text(l.t("SETTINGS", "AJUSTES")).font(display(if stack { 40.0 } else { 54.0 })).color(ink()))
         .child(row().key("account-title").gap(10.0).center_y()
             .child(label(l.t("SOULSEEK ACCOUNT", "CUENTA DE SOULSEEK")))
             .child(if s.account == Account::None { ping("account-ping") } else { el().key("account-ping") }))
-        .child(login_form(s))
+        .child(login_form(s, stack))
         .child(label(l.t("DOWNLOAD FOLDER", "CARPETA DE DESCARGAS")))
         .child(row().w_full().gap(10.0)
             .child(boxed(field("dir", &s.dir_edit).on_edit(|s: &mut State| &mut s.dir_edit).on_submit(|s: &mut State, _: &mut Tx| s.close_settings())).shrink().grow(1.0).min_w(0.0))
@@ -1411,13 +1798,12 @@ fn settings_panel(s: &State) -> El {
                     }
                 });
             })))
-        .child(row().w_full().gap(28.0)
-            .child(col().gap(8.0).child(label(l.t("MP3 QUALITY (KBPS)", "CALIDAD DEL MP3 (KBPS)"))).child(quality))
-            .child(col().gap(8.0).child(label(l.t("LANGUAGE", "IDIOMA"))).child(lang)))
+        .child(pair(
+            col().gap(8.0).child(label(l.t("MP3 QUALITY (KBPS)", "CALIDAD DEL MP3 (KBPS)"))).child(quality),
+            col().gap(8.0).child(label(l.t("LANGUAGE", "IDIOMA"))).child(lang),
+        ))
         .child(label(l.t("WHICH FILE TO DOWNLOAD", "QUÉ ARCHIVO DESCARGAR")))
-        .child(row().gap(0.0)
-            .child(choice("files-auto".into(), l.t("THE BEST ONE, BY ITSELF", "EL MEJOR, SOLO"), !s.settings.manual).on_press(|s: &mut State| s.settings.manual = false))
-            .child(choice("files-manual".into(), l.t("I PICK FOR EACH SONG", "ELIJO YO EN CADA CANCIÓN"), s.settings.manual).on_press(|s: &mut State| s.settings.manual = true)))
+        .child(if stack { col().w_full().gap(0.0).child(files_auto).child(files_manual) } else { row().gap(0.0).child(files_auto).child(files_manual) })
         .child(label(l.t("WHEN SOULSEEK CANNOT FIND A TRACK", "SI SOULSEEK NO ENCUENTRA UNA CANCIÓN")))
         .child(row().key("fallback").gap(10.0).center_y().cursor(Cursor::Pointer).on_press(|s: &mut State| s.settings.fallback = !s.settings.fallback)
             .child(row().size(22.0, 22.0).center().border(2.0, ink()).fill(if fb { ink() } else { Color::TRANSPARENT })
@@ -1430,33 +1816,40 @@ fn settings_panel(s: &State) -> El {
             })
             .child(row().size(22.0, 22.0).center().border(2.0, ink()).fill(if s.settings.hover_play { ink() } else { Color::TRANSPARENT })
                 .child(text(if s.settings.hover_play { "✓" } else { "" }).font(mono(13.0, 600.0)).color(paper())))
-            .child(text(l.t("PLAY A SONG WHEN THE MOUSE PASSES OVER IT", "SONAR UNA CANCIÓN CUANDO PASÁS EL MOUSE")).font(mono(14.0, 600.0)).color(ink())))
+            .child(if stack { hover_label.wrap().grow(1.0).min_w(0.0) } else { hover_label }))
         .child(el().h(6.0))
-        .child(row().w_full().justify_between().center_y()
-            .child(text(l.t("ENTER SAVES · ESC CLOSES", "ENTER GUARDA · ESC CIERRA")).font(mono(11.0, 500.0)).color(muted()))
+        .child(row().w_full().gap(12.0).justify_between().center_y()
+            .child(text(l.t("ENTER SAVES · ESC CLOSES", "ENTER GUARDA · ESC CIERRA")).font(mono(11.0, 500.0)).color(muted()).truncate().shrink().min_w(0.0))
             .child(button("save-settings", l.t("DONE", "LISTO"), true).on_press(|s: &mut State| s.close_settings())));
     col().key("settings-layer").absolute(0.0, 0.0).w_full().h_full().center()
         .child(el().key("scrim").absolute(0.0, 0.0).w_full().h_full().fill(ink().alpha(0.35)).on_press(|s: &mut State| s.close_settings()))
-        .child(panel)
+        .child(sheet("settings", panel, size))
         .transition(Transition::opacity())
 }
 
 /// The Soulseek account: who is signed in, or the form to sign in (which also creates the
 /// account, as Soulseek has no sign-up page).
-fn login_form(s: &State) -> El {
+/// `stack`: very little width, so the parts that are side by side go one under the other.
+fn login_form(s: &State, stack: bool) -> El {
     let l = s.lang;
     match &s.account {
         Account::App(name, _) => {
-            return row().key("signed-in").w_full().h(42.0).gap(12.0).center_y()
-                .child(el().size(10.0, 10.0).radius(5.0).fill(c("#2e9e4f")))
-                .child(text(format!("{} {}", l.t("SIGNED IN AS", "SESIÓN INICIADA COMO"), name.to_uppercase())).font(mono(14.0, 600.0)).color(ink()).grow(1.0))
-                .child(link_text("sign-out", l.t("SIGN OUT", "CERRAR SESIÓN")).on_press(|s: &mut State| s.sign_out()));
+            let dot = el().size(10.0, 10.0).radius(5.0).fill(c("#2e9e4f"));
+            let who = text(format!("{} {}", l.t("SIGNED IN AS", "SESIÓN INICIADA COMO"), name.to_uppercase())).font(mono(14.0, 600.0)).color(ink());
+            let out = link_text("sign-out", l.t("SIGN OUT", "CERRAR SESIÓN")).on_press(|s: &mut State| s.sign_out());
+            if stack {
+                return col().key("signed-in").w_full().gap(8.0)
+                    .child(row().w_full().gap(12.0).center_y().child(dot).child(who.wrap().grow(1.0).min_w(0.0)))
+                    .child(out);
+            }
+            return row().key("signed-in").w_full().h(42.0).gap(12.0).center_y().child(dot).child(who.grow(1.0)).child(out);
         }
         Account::Conf(name) => {
+            let who = text(format!("{} {}", l.t("USING THE ACCOUNT IN sockseek.conf:", "USANDO LA CUENTA DE sockseek.conf:"), name.to_uppercase())).font(mono(14.0, 600.0)).color(ink());
             return col().key("signed-in").w_full().gap(4.0)
-                .child(row().gap(12.0).center_y()
+                .child(row().w_full().gap(12.0).center_y()
                     .child(el().size(10.0, 10.0).radius(5.0).fill(c("#2e9e4f")))
-                    .child(text(format!("{} {}", l.t("USING THE ACCOUNT IN sockseek.conf:", "USANDO LA CUENTA DE sockseek.conf:"), name.to_uppercase())).font(mono(14.0, 600.0)).color(ink())));
+                    .child(if stack { who.wrap().grow(1.0).min_w(0.0) } else { who }));
         }
         Account::None => {}
     }
@@ -1474,29 +1867,29 @@ fn login_form(s: &State) -> El {
             "Save the password somewhere: Soulseek cannot reset it.",
             "Guardá la contraseña en algún lado: Soulseek no la puede recuperar.",
         )).key("login-save").font(mono(12.0, 600.0)).color(ink()).wrap())
-        .child(row().w_full().gap(10.0)
-            .child(boxed(field("login-user", &s.login_user).placeholder(l.t("name", "nombre"), muted()).on_edit(|s: &mut State| &mut s.login_user)).grow(1.0).min_w(0.0))
-            .child(boxed(field("login-pass", &s.login_pass).secure().placeholder(l.t("password", "contraseña"), muted()).on_edit(|s: &mut State| &mut s.login_pass)).grow(1.0).min_w(0.0)));
+        .child({
+            let user = boxed(field("login-user", &s.login_user).placeholder(l.t("name", "nombre"), muted()).on_edit(|s: &mut State| &mut s.login_user));
+            let pass = boxed(field("login-pass", &s.login_pass).secure().placeholder(l.t("password", "contraseña"), muted()).on_edit(|s: &mut State| &mut s.login_pass));
+            if stack { col().w_full().gap(10.0).child(user).child(pass) } else { row().w_full().gap(10.0).child(user.grow(1.0).min_w(0.0)).child(pass.grow(1.0).min_w(0.0)) }
+        });
     if !s.login_error.is_empty() {
         f = f.child(text(s.login_error.clone()).key("login-error").font(mono(12.0, 600.0)).color(red()).wrap());
     }
     let go = button("sign-in", if s.login_busy { l.t("SIGNING IN…", "ENTRANDO…") } else { l.t("SIGN IN / CREATE", "ENTRAR / CREAR") }, true)
         .on_press(|s: &mut State| s.sign_in());
-    f.child(row().w_full().gap(14.0).center_y()
-        .child(go)
-        .child(text(l.t("One account works on one computer at a time.", "Una cuenta funciona en una sola computadora a la vez.")).font(mono(11.0, 500.0)).color(muted()).wrap().shrink().min_w(0.0)))
+    let one = text(l.t("One account works on one computer at a time.", "Una cuenta funciona en una sola computadora a la vez.")).font(mono(11.0, 500.0)).color(muted()).wrap();
+    f.child(if stack { col().w_full().gap(10.0).child(go).child(one.w_full()) } else { row().w_full().gap(14.0).center_y().child(go).child(one.shrink().min_w(0.0)) })
 }
 
 /// The window that asks for the Soulseek account at launch. It can be skipped.
-fn login_window(s: &State) -> El {
+fn login_window(s: &State, size: [f32; 2]) -> El {
     let l = s.lang;
-    let panel = col().key("login").w(600.0).padding(28.0).gap(14.0).fill(paper()).border(3.0, ink())
-        .shadow(18.0, 0.0, ink())
-        .on_press(|_: &mut State| {})
+    let stack = tight(size);
+    let panel = col().gap(14.0)
         .child(row().gap(16.0).center_y()
-            .child(text("SOULSEEK").font(display(54.0)).color(ink()))
+            .child(text("SOULSEEK").font(display(if stack { 40.0 } else { 54.0 })).color(ink()))
             .child(if s.account == Account::None { ping("login-ping") } else { el().key("login-ping") }))
-        .child(login_form(s))
+        .child(login_form(s, stack))
         .child(el().w_full().h(2.0).fill(ink().alpha(0.15)))
         .child(row().w_full().gap(14.0).center_y()
             .child(text(l.t(
@@ -1506,6 +1899,6 @@ fn login_window(s: &State) -> El {
             .child(link_text("skip-login", l.t("SKIP →", "SALTEAR →")).on_press(|s: &mut State| s.login_open = false)));
     col().key("login-layer").absolute(0.0, 0.0).w_full().h_full().center()
         .child(el().key("login-scrim").absolute(0.0, 0.0).w_full().h_full().fill(ink().alpha(0.35)))
-        .child(panel)
+        .child(sheet("login", panel, size))
         .transition(Transition::opacity())
 }
