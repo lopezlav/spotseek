@@ -3,7 +3,7 @@
 
 use rune::color::hex;
 use rune::{
-    Align, Color, Curve, Cursor, Cx, Drag, El, Easing, Family, FileDialogOptions, LoopSpec, Phase as DragPhase, ScrollSpec, Shape, Spring, SurfaceFit, TextStyle, Transition, Tx,
+    Align, Color, Curve, Cursor, Cx, Drag, DragItem, El, Easing, Family, FileDialogOptions, LoopSpec, Phase as DragPhase, ScrollSpec, Shape, Spring, SurfaceFit, TextStyle, Transition, Tx,
     canvas,
     col, el, row, text, text_input,
 };
@@ -1004,7 +1004,26 @@ fn cell(s: &State, i: usize, t: &Track, open: bool, width: f32, list: bool) -> E
         r = r.child(mini("again", again, false).on_press(move |s: &mut State| s.decide(i, true)))
             .child(mini("skip", skip, true).on_press(move |s: &mut State| s.decide(i, false)));
     }
-    r
+    // The finished file (or the one that was in the folder already) drags out to another app.
+    drags(r, if t.path.is_empty() { &t.have } else { &t.path })
+}
+
+// ------------------------------------------------------------------ drag out
+
+/// What a drag of a downloaded song carries into another app (a DJ program, Finder, a chat):
+/// the file. None when there is no file (a demo path, or it was moved): the press stays a press.
+pub fn drag_item(path: &str) -> Option<DragItem> {
+    (!path.is_empty() && !path.starts_with("demo://") && std::path::Path::new(path).is_file()).then(|| DragItem::new().file(path).opaque(paper()))
+}
+
+/// `e` can be dragged out of the window as the file `path`. A press without a move is still a
+/// press, and the buttons inside `e` keep their own presses.
+fn drags(e: El, path: &str) -> El {
+    if path.is_empty() {
+        return e;
+    }
+    let p = path.to_string();
+    e.drag_out(move |_: &State| drag_item(&p))
 }
 
 // ------------------------------------------------------------------ details
@@ -1303,6 +1322,10 @@ fn detail_panel(s: &State, key: &str, d: &Detail, width: f32) -> El {
             cover.fill(stripe(i)).center().child(text(letter).font(display(if compact { 34.0 } else if ph < PANEL_H { 60.0 } else { 120.0 })).color(ink()))
         }
     };
+
+    if !d.preview {
+        cover = drags(cover, &d.path);
+    }
 
     let all_facts = facts_of(l, d);
     let mut facts = row().key("facts").gap(26.0).flex_wrap();
@@ -1735,6 +1758,9 @@ fn history_list(s: &State, except: &str, size: [f32; 2]) -> El {
             if open {
                 r = r.fill(ink().alpha(0.08));
             }
+            if !gone {
+                r = drags(r, &t.path);
+            }
             list = list.child(r).child(band(s, format!("hband-{key}"), open.then_some(key.clone()), width));
         }
         list = list.child(el().h(14.0));
@@ -1906,4 +1932,22 @@ fn login_window(s: &State, size: [f32; 2]) -> El {
         .child(el().key("login-scrim").absolute(0.0, 0.0).w_full().h_full().fill(ink().alpha(0.35)))
         .child(sheet("login", panel, size))
         .transition(Transition::opacity())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_real_file_drags_out() {
+        assert!(drag_item("").is_none());
+        assert!(drag_item("demo://ram-1").is_none());
+        assert!(drag_item("/no/such/folder/song.mp3").is_none(), "a file that was moved");
+        let f = std::env::temp_dir().join(format!("spotseek-drag-{}.mp3", std::process::id()));
+        std::fs::write(&f, b"x").unwrap();
+        let item = drag_item(&f.to_string_lossy()).expect("a file on the disk");
+        assert_eq!(item.paths(), [f.clone()]);
+        assert!(!item.allows_move(), "another app copies the file; it never moves it out of the folder");
+        let _ = std::fs::remove_file(f);
+    }
 }

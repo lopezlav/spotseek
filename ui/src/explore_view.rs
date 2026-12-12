@@ -323,7 +323,8 @@ fn card(s: &State, shelf: &str, j: usize, it: &Item, w: f32, play: Play) -> El {
         .child(text(sub).font(mono(11.0, 500.0)).color(muted()).truncate().w_full());
     if it.kind == "track" {
         if let Some((queue, at)) = play {
-            // Already downloaded: it plays.
+            // Already downloaded: it plays, and it drags out to another app.
+            c = drags(c, &queue[at].path);
             let on = playing_now(s, &queue[at]);
             let label = if on { l.t("❚❚ PAUSE", "❚❚ PAUSA") } else { l.t("▶ PLAY", "▶ ESCUCHAR") };
             c = c.child(row().key(format!("dl-{shelf}-{j}")).h(24.0).px(8.0).center().fill(if on { red() } else { ink() }).border(2.0, ink()).cursor(Cursor::Pointer).role("button").label(label)
@@ -569,7 +570,7 @@ fn track_list(s: &State, screen: &str, page: &Page, size: [f32; 2]) -> El {
             // A downloaded song: a double click on the row plays it. One click does nothing,
             // so the first click of the two does not leave the screen.
             let queue = songs.clone();
-            r = r.cursor(Cursor::Pointer).on_double_press_tx(move |s: &mut State, tx: &mut Tx| {
+            r = drags(r, &songs[k].path).cursor(Cursor::Pointer).on_double_press_tx(move |s: &mut State, tx: &mut Tx| {
                 s.explore_start(queue.clone(), k);
                 tx.wake_after(std::time::Duration::from_millis(100));
             });
@@ -627,7 +628,7 @@ fn player_bar(s: &State, size: [f32; 2]) -> El {
             sub = format!("{sub} · {}/{n}", at + 1);
         }
         col().w(w).gap(2.0)
-            .child(ticker("exp-title", &song.title.to_uppercase(), w, 13.0, 700.0, paper(), false).cursor(Cursor::Pointer).role("button").label(l.t("Open the album", "Abrir el álbum"))
+            .child(drags(ticker("exp-title", &song.title.to_uppercase(), w, 13.0, 700.0, paper(), false), &song.path).cursor(Cursor::Pointer).role("button").label(l.t("Open the album", "Abrir el álbum"))
                 .on_press(move |s: &mut State| s.explore.go(&album)))
             .child(text(sub).font(mono(11.0, 500.0)).color(paper().alpha(0.6)).truncate().w(w))
     };
@@ -638,7 +639,7 @@ fn player_bar(s: &State, size: [f32; 2]) -> El {
         let names_w = (w - 40.0 - 30.0 * 3.0 - 8.0 * 4.0).max(60.0);
         col().w_full().px(12.0).py(10.0).gap(8.0)
             .child(row().w_full().gap(8.0).center_y()
-                .child(pic(s, "exp-cover".into(), &song.image, &song.title, 40.0, false, at))
+                .child(drags(pic(s, "exp-cover".into(), &song.image, &song.title, 40.0, false, at), &song.path))
                 .child(names(names_w)).child(prev).child(next).child(close))
             .child(player(s, &song.path, secs, w + C_PAD * 2.0))
     } else {
@@ -647,7 +648,7 @@ fn player_bar(s: &State, size: [f32; 2]) -> El {
         let live = if on { 64.0 + 14.0 } else { 0.0 };
         let player_w = (size[0] - pad * 2.0 - 52.0 - names_w - 60.0 - live - 70.0 - 30.0 - 14.0 * 6.0).max(120.0);
         let mut r = row().w_full().px(pad).py(10.0).gap(14.0).center_y()
-            .child(pic(s, "exp-cover".into(), &song.image, &song.title, 52.0, false, at))
+            .child(drags(pic(s, "exp-cover".into(), &song.image, &song.title, 52.0, false, at), &song.path))
             .child(names(names_w))
             .child(row().child(prev).child(next))
             .child(row().grow(1.0).min_w(0.0).child(player(s, &song.path, secs, player_w + C_PAD * 2.0)));
