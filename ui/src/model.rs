@@ -449,6 +449,30 @@ impl State {
         }
     }
 
+    /// Explore's player: plays a downloaded song of a list, or pauses it when it plays.
+    pub fn explore_play(&mut self, queue: Arc<Vec<crate::explore::Song>>, at: usize) {
+        let Some(path) = queue.get(at).map(|s| s.path.clone()) else { return };
+        self.explore.cue(queue, at);
+        if self.handle.is_some() && !self.demo {
+            self.media.toggle(&path);
+        }
+    }
+
+    /// The next or the previous song of the player's list, from its start.
+    pub fn explore_step(&mut self, by: isize) {
+        let Some(path) = self.explore.step(by).map(|s| s.path.clone()) else { return };
+        if self.handle.is_some() && !self.demo {
+            self.media.seek(&path, 0.0);
+        }
+    }
+
+    pub fn explore_close_player(&mut self) {
+        if self.explore.song().is_some_and(|s| s.path == self.media.status().path) {
+            self.media.stop();
+        }
+        self.explore.close_player();
+    }
+
     /// Reads the history and the download folder on a thread, for Explore's marks.
     pub fn scan_have(&self) {
         if !self.persist {
@@ -1355,6 +1379,13 @@ impl State {
     /// something changed.
     pub fn tick(&mut self, now: f64) -> bool {
         self.now = now;
+        // Explore's player: at the end of a song, the next one of its list.
+        if self.explore.song().is_some() {
+            let st = self.media.status();
+            if self.explore.ended(&st.path, st.playing, st.buffering, st.pos) {
+                self.explore_step(1);
+            }
+        }
         // A long gap (the app was asleep) counts as a short one.
         let dt = (now - self.last_tick).clamp(0.0, 0.25);
         self.last_tick = now;

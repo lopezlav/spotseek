@@ -3,7 +3,9 @@
 //! it (ALL). Each album, playlist and track has a DOWNLOAD that starts the usual download.
 
 use super::*;
-use crate::explore::{BROWSE, FILTERS, HOME, Item, Load, Page, Section};
+use std::sync::Arc;
+
+use crate::explore::{BROWSE, FILTERS, HOME, Item, Load, Page, Section, Song};
 
 /// PASTE | EXPLORE, at the top of the paste screen and of Explore.
 pub(super) fn tabs(s: &State) -> El {
@@ -67,7 +69,7 @@ pub(super) fn explore(s: &State, size: [f32; 2]) -> El {
     }
     let body = col().key(format!("ex-body-{cur}")).w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false })
         .child(screen(s, &cur, size));
-    page.child(el().w_full().h(2.0).fill(ink())).child(body)
+    page.child(el().w_full().h(2.0).fill(ink())).child(body).child(player_bar(s, size))
 }
 
 fn filters(s: &State, size: [f32; 2]) -> El {
@@ -254,16 +256,17 @@ fn shelf(s: &State, screen: &str, sec: &Section, i: usize, size: [f32; 2]) -> El
     let gap = 14.0;
     let fits = (((size[0] - pad * 2.0) + gap) / (w + gap)).floor().max(1.0) as usize;
     let title = shelf_title(s, &id, &sec.title, i, sec.items.len() > fits, pad);
+    let (songs, at) = songs_of(s, &sec.items, "");
     let body = if open {
         let mut g = row().w_full().px(pad).gaps(18.0, gap).flex_wrap();
         for (j, it) in sec.items.iter().enumerate() {
-            g = g.child(card(s, &id, j, it, grid_w(size)));
+            g = g.child(card(s, &id, j, it, grid_w(size), at[j].map(|k| (songs.clone(), k))));
         }
         g
     } else {
         let mut r = row().gap(gap).px(pad);
         for (j, it) in sec.items.iter().enumerate() {
-            r = r.child(card(s, &id, j, it, w));
+            r = r.child(card(s, &id, j, it, w, at[j].map(|k| (songs.clone(), k))));
         }
         row().key(format!("shelf-{id}")).w_full().scroll_x().child(r)
     };
@@ -273,7 +276,30 @@ fn shelf(s: &State, screen: &str, sec: &Section, i: usize, size: [f32; 2]) -> El
         .child(title).child(body)
 }
 
-fn card(s: &State, shelf: &str, j: usize, it: &Item, w: f32) -> El {
+/// The downloaded songs of a list, for the player, and for each item its place among them.
+/// `cover` is the image for songs with none of their own (the tracks of an album).
+fn songs_of(s: &State, items: &[Item], cover: &str) -> (Arc<Vec<Song>>, Vec<Option<usize>>) {
+    let mut songs = Vec::new();
+    let mut at = Vec::with_capacity(items.len());
+    for t in items {
+        let path = if t.kind == "track" { s.have_track(&t.uri, &t.subtitle, &t.title) } else { None };
+        at.push(path.map(|path| {
+            songs.push(Song { path, title: t.title.clone(), artist: t.subtitle.clone(), image: if t.image.is_empty() { cover.to_string() } else { t.image.clone() }, secs: t.secs, album: t.album.clone() });
+            songs.len() - 1
+        }));
+    }
+    (Arc::new(songs), at)
+}
+
+/// This song is in the player and it plays.
+fn playing_now(s: &State, song: &Song) -> bool {
+    let st = s.media.status();
+    s.explore.song().is_some_and(|x| x.path == song.path) && st.path == song.path && (st.playing || st.buffering)
+}
+
+type Play = Option<(Arc<Vec<Song>>, usize)>;
+
+fn card(s: &State, shelf: &str, j: usize, it: &Item, w: f32, play: Play) -> El {
     let l = s.lang;
     let round = it.kind == "artist" || it.kind == "user";
     let sub = if it.subtitle.is_empty() { kind_label(l, &it.kind).to_string() } else { it.subtitle.to_uppercase() };
@@ -285,22 +311,23 @@ fn card(s: &State, shelf: &str, j: usize, it: &Item, w: f32) -> El {
         .child(text(it.title.to_uppercase()).font(mono(13.0, 700.0)).color(ink()).wrap().max_lines(2).w_full())
         .child(text(sub).font(mono(11.0, 500.0)).color(muted()).truncate().w_full());
     if it.kind == "track" {
-        if let Some(path) = s.have_track(&it.uri, &it.subtitle, &it.title) {
-            c = c.child(have_button(&format!("dl-{shelf}-{j}"), l.t("✓ DOWNLOADED", "✓ DESCARGADA"), path));
+        if let Some((queue, at)) = play {
+            // Already downloaded: it plays.
+            let on = playing_now(s, &queue[at]);
+            let label = if on { l.t("❚❚ PAUSE", "❚❚ PAUSA") } else { l.t("▶ PLAY", "▶ ESCUCHAR") };
+            c = c.child(row().key(format!("dl-{shelf}-{j}")).h(24.0).px(8.0).center().fill(if on { red() } else { ink() }).border(2.0, ink()).cursor(Cursor::Pointer).role("button").label(label)
+                .hover(red())
+                .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                    s.explore_play(queue.clone(), at);
+                    tx.wake_after(std::time::Duration::from_millis(100));
+                })
+                .child(text(label.to_string()).font(mono(11.0, 700.0)).color(paper())));
         } else {
             let uri = it.uri.clone();
             c = c.child(small_button(&format!("dl-{shelf}-{j}"), l.t("DOWNLOAD ↓", "DESCARGAR ↓")).on_press(move |s: &mut State| s.explore_download(&uri)));
         }
     }
     c
-}
-
-/// "Already downloaded": ink, with a check. A press shows the file in the folder.
-fn have_button(key: &str, label: &str, path: String) -> El {
-    row().key(key).h(24.0).px(8.0).center().fill(ink()).border(2.0, ink()).cursor(Cursor::Pointer).role("button").label(label)
-        .hover(red())
-        .on_press(move |_: &mut State| reveal(&path))
-        .child(text(label.to_string()).font(mono(11.0, 700.0)).color(paper()))
 }
 
 fn small_button(key: &str, label: &str) -> El {
@@ -374,8 +401,9 @@ fn search_results(s: &State, key: &str, page: &Page, size: [f32; 2], mut out: El
             let id = format!("{key}#{}", sec.key.clone() + &sec.title);
             let w = grid_w(size);
             let mut g = row().w_full().px(pad).gaps(18.0, 14.0).flex_wrap();
+            let (songs, at) = songs_of(s, &sec.items, "");
             for (j, it) in sec.items.iter().enumerate() {
-                g = g.child(card(s, &id, j, it, w));
+                g = g.child(card(s, &id, j, it, w, at[j].map(|k| (songs.clone(), k))));
             }
             out = out.child(g);
         } else {
@@ -409,8 +437,8 @@ fn header(s: &State, page: &Page, size: [f32; 2]) -> El {
             l.t("✓ ALL ALREADY DOWNLOADED", "✓ YA DESCARGASTE TODAS").to_string()
         } else {
             match l {
-                Lang::En => format!("✓ {had} OF {} ALREADY DOWNLOADED · DOWNLOAD ALL ASKS ABOUT THEM", page.tracks.len()),
-                Lang::Es => format!("✓ YA TENÉS {had} DE {} · DESCARGAR TODO TE PREGUNTA POR ESAS", page.tracks.len()),
+                Lang::En => format!("✓ {had} OF {} ALREADY DOWNLOADED · ▶ PLAYS THEM", page.tracks.len()),
+                Lang::Es => format!("✓ YA TENÉS {had} DE {} · ▶ LAS ESCUCHÁS", page.tracks.len()),
             }
         };
         facts = facts.child(text(msg).font(mono(12.0, 700.0)).color(ink()).wrap().w_full());
@@ -422,6 +450,13 @@ fn header(s: &State, page: &Page, size: [f32; 2]) -> El {
     if page.kind == "album" || page.kind == "playlist" {
         let uri = page.uri.clone();
         buttons = buttons.child(button("ex-download", l.t("DOWNLOAD ALL ↓", "DESCARGAR TODO ↓"), true).on_press(move |s: &mut State| s.explore_download(&uri)));
+    }
+    if had > 0 {
+        let (songs, _) = songs_of(s, &page.tracks, &page.image);
+        buttons = buttons.child(button("ex-play", l.t("▶ PLAY DOWNLOADED", "▶ ESCUCHAR LAS DESCARGADAS"), false).on_press_tx(move |s: &mut State, tx: &mut Tx| {
+            s.explore_play(songs.clone(), 0);
+            tx.wake_after(std::time::Duration::from_millis(100));
+        }));
     }
     if let Some(link) = crate::explore::web_link(&page.uri) {
         buttons = buttons.child(button("ex-spotify", l.t("OPEN IN SPOTIFY ↗", "ABRIR EN SPOTIFY ↗"), false).on_press_tx(move |_: &mut State, tx: &mut Tx| {
@@ -457,9 +492,9 @@ fn track_list(s: &State, screen: &str, page: &Page, size: [f32; 2]) -> El {
     let wide = !tight(size);
     let is_album = page.kind == "album";
     let mut list = col().key(format!("tracks-{screen}")).w_full().px((pad - 8.0).max(0.0));
+    let (songs, at) = songs_of(s, &page.tracks, &page.image);
     for (i, t) in page.tracks.iter().enumerate() {
         let mark = !s.explore.highlight.is_empty() && s.explore.highlight == t.uri;
-        let have = s.have_track(&t.uri, &t.subtitle, &t.title);
         let lead = if is_album {
             row().size(36.0, 36.0).center().child(text(format!("{}", i + 1)).font(mono(13.0, 600.0)).color(muted()))
         } else {
@@ -500,13 +535,20 @@ fn track_list(s: &State, screen: &str, page: &Page, size: [f32; 2]) -> El {
             r = r.child(text(clock(t.secs as f64)).font(mono(12.0, 600.0)).color(muted()).w(44.0).align(Align::End));
         }
         let uri = t.uri.clone();
-        r = r.child(match have {
-            // Already downloaded: a check; a press shows the file in the folder.
-            Some(path) => row().key(format!("trdl-{screen}-{i}")).size(30.0, 30.0).center().fill(ink()).border(2.0, ink()).cursor(Cursor::Pointer).role("button")
-                .label(l.t("Already downloaded: show the file", "Ya descargada: mostrar el archivo"))
-                .hover(red())
-                .on_press(move |_: &mut State| reveal(&path))
-                .child(text("✓").font(mono(15.0, 700.0)).color(paper())),
+        r = r.child(match at[i] {
+            // Already downloaded: it plays (the ink button), and pauses when it is the one that plays.
+            Some(k) => {
+                let on = playing_now(s, &songs[k]);
+                let queue = songs.clone();
+                row().key(format!("trdl-{screen}-{i}")).size(30.0, 30.0).center().fill(if on { red() } else { ink() }).border(2.0, ink()).cursor(Cursor::Pointer).role("button")
+                    .label(if on { l.t("Pause", "Pausa") } else { l.t("Play (already downloaded)", "Escuchar (ya descargada)") })
+                    .hover(red())
+                    .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                        s.explore_play(queue.clone(), k);
+                        tx.wake_after(std::time::Duration::from_millis(100));
+                    })
+                    .child(text(if on { "❚❚" } else { "▶" }).font(mono(if on { 10.0 } else { 13.0 }, 700.0)).color(paper()))
+            }
             None => row().key(format!("trdl-{screen}-{i}")).size(30.0, 30.0).center().border(2.0, ink()).cursor(Cursor::Pointer).role("button").label(l.t("Download", "Descargar"))
                 .hover(red())
                 .on_press(move |s: &mut State| s.explore_download(&uri))
@@ -529,4 +571,71 @@ fn short_count(n: u64) -> String {
         1_000_000..=999_999_999 => format!("{:.1}M", n as f64 / 1e6),
         _ => format!("{:.1}B", n as f64 / 1e9),
     }
+}
+
+/// The player, at the bottom of Explore: the cover and the names of the downloaded song, the
+/// previous and the next of its list, play and the waveform (a press or a drag jumps there),
+/// the file in its folder, and close.
+fn player_bar(s: &State, size: [f32; 2]) -> El {
+    let Some(song) = s.explore.song() else { return el().key("ex-player") };
+    let l = s.lang;
+    let on = playing_now(s, song);
+    let (n, at) = (s.explore.queue.len(), s.explore.at);
+    let step = |key: &str, glyph: &str, label: &'static str, by: isize, ok: bool| {
+        row().key(key).size(30.0, 30.0).center().role("button").label(label)
+            .cursor(if ok { Cursor::Pointer } else { Cursor::Default })
+            .hover(if ok { red() } else { Color::TRANSPARENT })
+            .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                s.explore_step(by);
+                tx.wake_after(std::time::Duration::from_millis(100));
+            })
+            .child(text(glyph.to_string()).font(mono(12.0, 700.0)).color(if ok { paper() } else { paper().alpha(0.25) }))
+    };
+    let prev = step("exp-prev", "◀◀", l.t("Previous", "Anterior"), -1, at > 0);
+    let next = step("exp-next", "▶▶", l.t("Next", "Siguiente"), 1, at + 1 < n);
+    let close = row().key("exp-close").size(30.0, 30.0).center().cursor(Cursor::Pointer).role("button").label(l.t("Close the player", "Cerrar el reproductor"))
+        .hover(red())
+        .on_press(|s: &mut State| s.explore_close_player())
+        .child(text("×").font(mono(18.0, 600.0)).color(paper()));
+    let path = song.path.clone();
+    let file = text(l.t("FILE ↗", "ARCHIVO ↗")).key("exp-file").font(mono(12.0, 700.0)).color(paper()).cursor(Cursor::Pointer).role("button")
+        .label(l.t("Show the file in its folder", "Mostrar el archivo en su carpeta"))
+        .on_press(move |_: &mut State| reveal(&path));
+    let names = |w: f32| {
+        let album = song.album.clone();
+        let mut sub = song.artist.to_uppercase();
+        if n > 1 {
+            sub = format!("{sub} · {}/{n}", at + 1);
+        }
+        col().w(w).gap(2.0)
+            .child(ticker("exp-title", &song.title.to_uppercase(), w, 13.0, 700.0, paper(), false).cursor(Cursor::Pointer).role("button").label(l.t("Open the album", "Abrir el álbum"))
+                .on_press(move |s: &mut State| s.explore.go(&album)))
+            .child(text(sub).font(mono(11.0, 500.0)).color(paper().alpha(0.6)).truncate().w(w))
+    };
+    let secs = song.secs as f64;
+    let bar = if tight(size) {
+        // Two lines: what plays and the buttons, then play and the waveform.
+        let w = size[0] - 24.0;
+        let names_w = (w - 40.0 - 30.0 * 3.0 - 8.0 * 4.0).max(60.0);
+        col().w_full().px(12.0).py(10.0).gap(8.0)
+            .child(row().w_full().gap(8.0).center_y()
+                .child(pic(s, "exp-cover".into(), &song.image, &song.title, 40.0, false, at))
+                .child(names(names_w)).child(prev).child(next).child(close))
+            .child(player(s, &song.path, secs, w + C_PAD * 2.0))
+    } else {
+        let pad = ex_pad(size);
+        let names_w = (size[0] * 0.2).clamp(150.0, 260.0);
+        let live = if on { 64.0 + 14.0 } else { 0.0 };
+        let player_w = (size[0] - pad * 2.0 - 52.0 - names_w - 60.0 - live - 70.0 - 30.0 - 14.0 * 6.0).max(120.0);
+        let mut r = row().w_full().px(pad).py(10.0).gap(14.0).center_y()
+            .child(pic(s, "exp-cover".into(), &song.image, &song.title, 52.0, false, at))
+            .child(names(names_w))
+            .child(row().child(prev).child(next))
+            .child(row().grow(1.0).min_w(0.0).child(player(s, &song.path, secs, player_w + C_PAD * 2.0)));
+        if on {
+            r = r.child(live_line(&s.media.levels(), 64.0, 26.0, yellow()));
+        }
+        r.child(file).child(close)
+    };
+    bar.key("ex-player").fill(ink()).transition(Transition::offset(0.0, 24.0).combined(Transition::opacity()))
 }

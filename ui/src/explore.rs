@@ -54,6 +54,19 @@ pub struct Page {
     pub sections: Vec<Section>,
 }
 
+/// A downloaded song in the player: the file, and what Spotify says about it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Song {
+    pub path: String,
+    pub title: String,
+    pub artist: String,
+    /// An image URL (the cover).
+    pub image: String,
+    pub secs: u32,
+    /// The album (its uri), so the player can open it.
+    pub album: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Load {
     Loading,
@@ -117,6 +130,12 @@ pub struct Explore {
     pub expanded: HashSet<String>,
     /// A track to point at when its album opens (its uri).
     pub highlight: String,
+    /// The player: the downloaded songs of the list a song was played from, and which one it
+    /// is at. Empty: no player.
+    pub queue: std::sync::Arc<Vec<Song>>,
+    pub at: usize,
+    /// The song played a moment ago, and how far: to see that it ended (and go to the next).
+    heard: (bool, f64),
     handle: Option<AppHandle<State>>,
     lang: &'static str,
     proc: Mutex<Option<Proc>>,
@@ -136,6 +155,9 @@ impl Explore {
             pages: HashMap::new(),
             expanded: HashSet::new(),
             highlight: String::new(),
+            queue: Default::default(),
+            at: 0,
+            heard: (false, 0.0),
             handle,
             lang: if es { "es" } else { "en" },
             proc: Mutex::new(None),
@@ -143,6 +165,55 @@ impl Explore {
             waiting: Mutex::new(HashMap::new()),
             images: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The song in the player.
+    pub fn song(&self) -> Option<&Song> {
+        self.queue.get(self.at)
+    }
+
+    /// Puts a list in the player at one song. False when that song is in it already.
+    pub fn cue(&mut self, queue: std::sync::Arc<Vec<Song>>, at: usize) -> bool {
+        let Some(new) = queue.get(at) else { return false };
+        let same = self.song().is_some_and(|s| s.path == new.path);
+        self.queue = queue;
+        self.at = at;
+        self.heard = (false, 0.0);
+        !same
+    }
+
+    /// The next (1) or the previous (-1) song of the list, if there is one.
+    pub fn step(&mut self, by: isize) -> Option<&Song> {
+        let to = self.at as isize + by;
+        if to < 0 || to as usize >= self.queue.len() {
+            return None;
+        }
+        self.at = to as usize;
+        self.heard = (false, 0.0);
+        self.song()
+    }
+
+    pub fn close_player(&mut self) {
+        self.queue = Default::default();
+        self.at = 0;
+        self.heard = (false, 0.0);
+    }
+
+    /// Call with the player's state on each tick. True when the song has just ended: the sound
+    /// stops at 0:00 by itself, after it played (a pause keeps its place).
+    pub fn ended(&mut self, path: &str, playing: bool, waiting: bool, pos: f64) -> bool {
+        let Some(song) = self.song() else { return false };
+        if song.path != path {
+            self.heard = (false, 0.0);
+            return false;
+        }
+        if playing || waiting {
+            self.heard = (true, pos);
+            return false;
+        }
+        let ended = self.heard.0 && self.heard.1 > 1.0 && pos == 0.0;
+        self.heard = (false, 0.0);
+        ended
     }
 
     pub fn current(&self) -> &str {
@@ -323,7 +394,7 @@ impl Explore {
     }
 
     /// The backend stopped: what it did not answer fails, and the next request starts it again.
-    pub fn ended(&mut self) {
+    pub fn backend_ended(&mut self) {
         *self.proc.lock().unwrap() = None;
         let waiting: Vec<Want> = self.waiting.lock().unwrap().drain().map(|(_, w)| w).collect();
         for w in waiting {
@@ -363,7 +434,7 @@ fn start(handle: AppHandle<State>, lang: &str) -> Option<Proc> {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             handle.update(move |s: &mut State, _| s.explore.got(&line));
         }
-        handle.update(|s: &mut State, _| s.explore.ended());
+        handle.update(|s: &mut State, _| s.explore.backend_ended());
     });
     Some(Proc { child, stdin })
 }
@@ -398,6 +469,23 @@ mod tests {
         assert_eq!(e.current(), "spotify:album:b");
         e.home();
         assert!(!e.back());
+    }
+
+    #[test]
+    fn the_player_goes_to_the_next_song_at_the_end() {
+        let mut e = Explore::new(None, false);
+        let q = std::sync::Arc::new(vec![Song { path: "a.mp3".into(), ..Default::default() }, Song { path: "b.mp3".into(), ..Default::default() }]);
+        assert!(e.cue(q.clone(), 0));
+        assert!(!e.cue(q, 0), "the same song: only play or pause");
+        assert!(!e.ended("a.mp3", true, false, 12.0));
+        assert!(!e.ended("a.mp3", false, false, 12.0), "a pause is not the end");
+        assert!(!e.ended("a.mp3", true, false, 200.0));
+        assert!(e.ended("a.mp3", false, false, 0.0), "it stopped at 0:00 after it played");
+        assert_eq!(e.step(1).map(|s| s.path.as_str()), Some("b.mp3"));
+        assert!(e.step(1).is_none(), "the last song");
+        assert!(!e.ended("other.mp3", false, false, 0.0), "another file plays");
+        e.close_player();
+        assert!(e.song().is_none());
     }
 
     #[test]

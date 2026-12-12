@@ -75,6 +75,13 @@ fn on_key(s: &mut State, ev: &KeyEvent, _: &mut Tx) -> bool {
                 }
             }
         }
+        // Space plays and pauses Explore's player (not while typing in the search field).
+        Key::Text(t) if t == " " && s.phase == Phase::Idle && s.explore.open && !s.explore.query.focused && !s.settings_open && !s.login_open => {
+            let Some(path) = s.explore.song().map(|x| x.path.clone()) else { return false };
+            if !s.demo {
+                s.media.toggle(&path);
+            }
+        }
         Key::Enter if s.phase == Phase::Idle && !s.explore.open && !s.settings_open && !s.login_open => s.start(),
         Key::Command(',') => s.settings_open = true,
         _ => return false,
@@ -487,8 +494,20 @@ fn scene_explore_album(s: &mut State) {
     s.explore.highlight = "spotify:track:2cGxRwrMyEAp8dEbuZaVv6".into();
     explore_scene(s, "spotify:album:4m2880jivSbbyEGAKfITCa", "album");
     // Three songs are already in the folder.
-    let have = ["0dEIca2nhcxDUV8C5QkPYb", "3ctALmweZBapfBdFiIVpji", "7Bxv0WL7UC6WwQpk9TzdMJ"].map(|id| (id, "/tmp/x.mp3"));
+    let have = [("0dEIca2nhcxDUV8C5QkPYb", "demo://ram-1"), ("3ctALmweZBapfBdFiIVpji", "demo://ram-2"), ("7Bxv0WL7UC6WwQpk9TzdMJ", "demo://ram-4")];
     *s.have.lock().unwrap() = Some(history::Library::with_ids(&have));
+}
+
+/// The player at the bottom: the second downloaded song of the album plays.
+fn scene_explore_player(s: &mut State) {
+    scene_explore_album(s);
+    s.explore.highlight.clear();
+    let page = explore_page("album");
+    let song = |i: usize, path: &str| explore::Song { path: path.into(), title: page.tracks[i].title.clone(), artist: page.tracks[i].subtitle.clone(), secs: page.tracks[i].secs, album: page.uri.clone(), ..Default::default() };
+    s.explore.cue(std::sync::Arc::new(vec![song(0, "demo://ram-1"), song(1, "demo://ram-2"), song(3, "demo://ram-4")]), 1);
+    s.media.fake_wave("demo://ram-2", 322.0, 7);
+    s.media.fake_levels(5);
+    s.media.fake_status(media::Status { path: "demo://ram-2".into(), playing: true, pos: 118.0, dur: 322.0, ..Default::default() });
 }
 
 fn scene_explore_playlist(s: &mut State) {
@@ -536,6 +555,7 @@ fn main() {
             ("explore-artist", scene_explore_artist),
             ("explore-album", scene_explore_album),
             ("explore-playlist", scene_explore_playlist),
+            ("explore-player", scene_explore_player),
             ("explore-loading", scene_explore_loading),
             ("explore-failed", scene_explore_failed),
             ("update", scene_update),
