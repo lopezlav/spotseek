@@ -50,6 +50,10 @@
   (they may need a Spotify sign-in or the app's own Spotify keys). `SPOTSEEK_EXPLORE=1` opens the
   tab at launch; `SPOTSEEK_EXPLORE=spotify:artist:…` (or `search:words`) opens that screen. Scenes: `explore`, `explore-search`, `explore-artist`, `explore-album`,
   `explore-playlist` (pages from `ui/testdata/explore/`, no network).
+- Try a branch as an installed app: `scripts/install-dev.sh` builds the checkout as
+  `~/Applications/Spotseek Dev.app` (blue icon with DEV, own data folder
+  `~/Library/Application Support/Spotseek Dev`, no update check) and opens it. It does not touch
+  /Applications/Spotseek.app. Do not download in both apps at once (one Soulseek login).
 - Headless screens: `cd ui && cargo run --release -- --snap out.png --scene <name>` (`--list-scenes`).
   `SPOTSEEK_LANG=es` renders the Spanish text.
 - Texts are in English and Spanish (`Lang::t(en, es)`). Spanish is neutral with "vos":
