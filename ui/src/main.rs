@@ -9,6 +9,7 @@
 
 mod account;
 mod backend;
+mod explore;
 mod gfx;
 mod history;
 mod i18n;
@@ -62,6 +63,11 @@ fn on_key(s: &mut State, ev: &KeyEvent, _: &mut Tx) -> bool {
         Key::Enter if s.login_open => s.sign_in(),
         Key::Escape if s.hover_started.is_some() => s.stop_hover(),
         Key::Escape if s.open.is_some() => s.open = None,
+        Key::Escape if s.phase == Phase::Idle && s.explore.open => {
+            if !s.explore.back() {
+                s.set_tab(false);
+            }
+        }
         Key::Text(t) if t == " " && s.open.is_some() && !(s.phase == Phase::Idle && s.link.focused) => {
             if let Some(d) = s.open.clone().and_then(|k| s.detail_of(&k)) {
                 if !d.path.is_empty() && !s.demo {
@@ -69,7 +75,7 @@ fn on_key(s: &mut State, ev: &KeyEvent, _: &mut Tx) -> bool {
                 }
             }
         }
-        Key::Enter if s.phase == Phase::Idle && !s.settings_open && !s.login_open => s.start(),
+        Key::Enter if s.phase == Phase::Idle && !s.explore.open && !s.settings_open && !s.login_open => s.start(),
         Key::Command(',') => s.settings_open = true,
         _ => return false,
     }
@@ -439,6 +445,63 @@ fn scene_settings(s: &mut State) {
     s.settings_open = true;
 }
 
+// ------------------------------------------------------------------ explore scenes
+
+/// Pages that the backend answered once (Spotify, December 2026), so the scenes need no network.
+fn explore_page(name: &str) -> explore::Page {
+    let raw = match name {
+        "home" => include_str!("../testdata/explore/home.json"),
+        "browse" => include_str!("../testdata/explore/browse.json"),
+        "search" => include_str!("../testdata/explore/search.json"),
+        "artist" => include_str!("../testdata/explore/artist.json"),
+        "album" => include_str!("../testdata/explore/album.json"),
+        _ => include_str!("../testdata/explore/playlist.json"),
+    };
+    serde_json::from_str(raw).expect("explore scene page")
+}
+
+fn explore_scene(s: &mut State, key: &str, page: &str) {
+    s.explore.open = true;
+    s.explore.pages.insert(explore::HOME.into(), explore::Load::Ready(explore_page("home")));
+    s.explore.pages.insert(explore::BROWSE.into(), explore::Load::Ready(explore_page("browse")));
+    if key != explore::HOME {
+        s.explore.stack.push(key.into());
+        s.explore.pages.insert(key.into(), explore::Load::Ready(explore_page(page)));
+    }
+}
+
+fn scene_explore(s: &mut State) {
+    explore_scene(s, explore::HOME, "home");
+}
+
+fn scene_explore_search(s: &mut State) {
+    s.explore.query = rune::TextEdit::new("bicep");
+    explore_scene(s, "search:bicep", "search");
+}
+
+fn scene_explore_artist(s: &mut State) {
+    explore_scene(s, "spotify:artist:73A3bLnfnz5BoQjb4gNCga", "artist");
+}
+
+fn scene_explore_album(s: &mut State) {
+    s.explore.highlight = "spotify:track:2cGxRwrMyEAp8dEbuZaVv6".into();
+    explore_scene(s, "spotify:album:4m2880jivSbbyEGAKfITCa", "album");
+}
+
+fn scene_explore_playlist(s: &mut State) {
+    explore_scene(s, "spotify:playlist:37i9dQZF1DX8tZsk68tuDw", "playlist");
+}
+
+fn scene_explore_loading(s: &mut State) {
+    s.explore.open = true;
+    s.explore.pages.insert(explore::HOME.into(), explore::Load::Loading);
+}
+
+fn scene_explore_failed(s: &mut State) {
+    s.explore.open = true;
+    s.explore.pages.insert(explore::HOME.into(), explore::Load::Failed("Spotify asks to slow down; try again in a minute".into()));
+}
+
 fn main() {
     rune::prewarm_gpu();
     let spec = AppSpec {
@@ -465,6 +528,13 @@ fn main() {
             ("playing", scene_playing),
             ("log", scene_log),
             ("long-names", scene_long_names),
+            ("explore", scene_explore),
+            ("explore-search", scene_explore_search),
+            ("explore-artist", scene_explore_artist),
+            ("explore-album", scene_explore_album),
+            ("explore-playlist", scene_explore_playlist),
+            ("explore-loading", scene_explore_loading),
+            ("explore-failed", scene_explore_failed),
             ("update", scene_update),
             ("updating", scene_updating),
             ("update-failed", scene_update_failed),
@@ -481,6 +551,17 @@ fn main() {
         let mut s = State::new(Some(handle));
         s.ask_login_at_launch();
         s.check_update();
+        // SPOTSEEK_EXPLORE=1 opens Explore; a Spotify uri or "search:words" opens that screen.
+        if let Ok(k) = std::env::var("SPOTSEEK_EXPLORE") {
+            s.login_open = false;
+            s.set_tab(true);
+            if let Some(q) = k.strip_prefix("search:") {
+                s.explore.query = rune::TextEdit::new(q);
+                s.explore.search();
+            } else if k.starts_with("spotify:") {
+                s.explore.open_item(&k, "");
+            }
+        }
         s
     })
         .on_close(|s: &mut State, _| {
@@ -488,6 +569,7 @@ fn main() {
                 r.stop();
             }
             s.media.stop();
+            s.explore.stop();
         })
         .on_focus(|s: &mut State, focused, _| s.set_focus(focused))
         .compositor(gfx::Gfx::default())

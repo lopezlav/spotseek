@@ -1,0 +1,499 @@
+//! The Explore tab: Spotify's home page, genres, search, artists, albums and playlists, in
+//! Spotseek's look. Each list of things is a shelf: one row that scrolls sideways, or all of
+//! it (ALL). Each album, playlist and track has a DOWNLOAD that starts the usual download.
+
+use super::*;
+use crate::explore::{BROWSE, FILTERS, HOME, Item, Load, Page, Section};
+
+/// PASTE | EXPLORE, at the top of the paste screen and of Explore.
+pub(super) fn tabs(s: &State) -> El {
+    let l = s.lang;
+    let on = s.explore.open;
+    let part = |key: &str, label: &str, sel: bool, explore: bool| {
+        row().key(key).h(28.0).px(12.0).center().cursor(Cursor::Pointer).role("tab").label(label)
+            .fill(if sel { ink() } else { Color::TRANSPARENT })
+            .hover(if sel { ink() } else { yellow() })
+            .on_press(move |s: &mut State| s.set_tab(explore))
+            .child(text(label.to_string()).font(mono(13.0, 700.0)).color(if sel { paper() } else { ink() }))
+    };
+    row().key("tabs").border(2.0, ink())
+        .child(part("tab-paste", l.t("PASTE", "PEGAR"), !on, false))
+        .child(part("tab-explore", l.t("EXPLORE", "EXPLORAR"), on, true))
+}
+
+fn ex_pad(size: [f32; 2]) -> f32 {
+    if vertical(size) { 16.0 } else { 36.0 }
+}
+
+pub(super) fn explore(s: &State, size: [f32; 2]) -> El {
+    let l = s.lang;
+    let v = vertical(size);
+    let pad = ex_pad(size);
+    let e = &s.explore;
+    let cur = e.current().to_string();
+    let mut top = row().key("ex-top").w_full().gap(14.0).center_y().child(tabs(s)).child(el().grow(1.0));
+    if e.stack.len() > 1 {
+        if !v || e.stack.len() > 2 {
+            top = top.child(link_text("ex-home", l.t("START", "INICIO")).on_press(|s: &mut State| s.explore.home()));
+        }
+        top = top.child(link_text("ex-back", l.t("← BACK", "← VOLVER")).on_press(|s: &mut State| {
+            s.explore.back();
+        }));
+    }
+    // The big word shrinks to a band: the paste screen's headline melts into it.
+    let head_h = if size[1] < 640.0 { 0.0 } else if v { ((size[0] - pad * 2.0) / 5.2).clamp(46.0, 96.0) } else { 104.0 };
+    let field = text_input(&e.query, mono(if tight(size) { 16.0 } else { 20.0 }, 500.0)).key("ex-query").single_line().w_full().caret(ink(), red().alpha(0.25))
+        .color(ink()).placeholder(if vertical(size) { l.t("SEARCH SPOTIFY…", "BUSCÁ EN SPOTIFY…") } else { l.t("SEARCH SONGS, ARTISTS, ALBUMS, PLAYLISTS…", "BUSCÁ CANCIONES, ARTISTAS, ÁLBUMES, PLAYLISTS…") }, muted())
+        .on_edit(|s: &mut State| &mut s.explore.query)
+        .on_submit(|s: &mut State, _: &mut Tx| s.explore.search());
+    let typed = !e.query.text.trim().is_empty();
+    let go = row().key("ex-go").size(44.0, 44.0).center().cursor(Cursor::Pointer).role("button").label(l.t("Search", "Buscar"))
+        .fill(if typed { ink() } else { ink().alpha(0.12) })
+        .hover(red())
+        .on_press(|s: &mut State| s.explore.search())
+        .child(text("→").font(mono(24.0, 600.0)).color(paper()));
+    let search = row().key("ex-search").w_full().gap(12.0).center_y()
+        .child(col().grow(1.0).min_w(0.0).gap(4.0).child(field)
+            .child(el().key("ex-underline").w_full().h(3.0).fill(if typed { ink() } else { ink().alpha(0.25) }).motion(Spring::new(0.3, 0.0))))
+        .child(go);
+    let mut page = col().key("explore").w_full().h_full().pt(if v { 12.0 } else { 22.0 }).gap(12.0)
+        .child(top.px(pad));
+    if head_h > 0.0 {
+        page = page.child(row().w_full().px(pad).child(headline(s, l.t("Explore", "Explorá")).h(head_h)));
+    }
+    page = page.child(search.px(pad));
+    if cur.starts_with("search:") {
+        page = page.child(filters(s, size).px(pad));
+    }
+    let body = col().key(format!("ex-body-{cur}")).w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false })
+        .child(screen(s, &cur, size));
+    page.child(el().w_full().h(2.0).fill(ink())).child(body)
+}
+
+fn filters(s: &State, size: [f32; 2]) -> El {
+    let l = s.lang;
+    let names = [l.t("ALL", "TODO"), l.t("SONGS", "CANCIONES"), l.t("ARTISTS", "ARTISTAS"), l.t("ALBUMS", "ÁLBUMES"), l.t("PLAYLISTS", "PLAYLISTS"), l.t("PROFILES", "PERFILES")];
+    // Only the kinds this search found.
+    let have: Vec<String> = match s.explore.page(s.explore.current()) {
+        Some(Load::Ready(p)) => p.sections.iter().map(|x| x.key.clone()).collect(),
+        _ => vec![],
+    };
+    let mut r = row().key("ex-filters").w_full().gaps(8.0, 8.0).flex_wrap();
+    for (i, name) in names.iter().enumerate() {
+        if i > 0 && !have.iter().any(|k| k == FILTERS[i]) {
+            continue;
+        }
+        let sel = s.explore.filter == i;
+        r = r.child(row().key(format!("ex-filter-{i}")).h(if tight(size) { 24.0 } else { 26.0 }).px(10.0).center().border(2.0, ink()).cursor(Cursor::Pointer).role("button").label(*name)
+            .fill(if sel { ink() } else { Color::TRANSPARENT })
+            .hover(if sel { ink() } else { yellow() })
+            .on_press(move |s: &mut State| s.explore.filter = i)
+            .child(text(name.to_string()).font(mono(12.0, 700.0)).color(if sel { paper() } else { ink() })));
+    }
+    r
+}
+
+/// The content of one screen, in the scroll area.
+fn screen(s: &State, key: &str, size: [f32; 2]) -> El {
+    let l = s.lang;
+    let pad = ex_pad(size);
+    let mut out = col().key(format!("ex-screen-{key}")).w_full().pt(18.0).pb(40.0).gap(30.0);
+    if key == HOME {
+        // Spotify's start page (what is popular where you are), then the genres.
+        let mut i = 0;
+        match s.explore.page(HOME) {
+            Some(Load::Ready(p)) => {
+                for sec in &p.sections {
+                    out = out.child(shelf(s, key, sec, i, size));
+                    i += 1;
+                }
+            }
+            other => out = out.child(state_line(s, HOME, other, pad)),
+        }
+        if let Some(Load::Ready(b)) = s.explore.page(BROWSE) {
+            for sec in &b.sections {
+                let sec = Section { title: l.t("Genres and moods", "Géneros y climas").into(), ..sec.clone() };
+                out = out.child(genre_grid(s, key, &sec, i, size));
+                i += 1;
+            }
+        }
+        return out;
+    }
+    let page = match s.explore.page(key) {
+        Some(Load::Ready(p)) => p,
+        other => return out.child(state_line(s, key, other, pad)),
+    };
+    if key.starts_with("search:") {
+        return search_results(s, key, page, size, out);
+    }
+    out = out.gap(26.0).child(header(s, page, size));
+    if !page.tracks.is_empty() {
+        let list = track_list(s, key, page, size);
+        out = out.child(if page.kind == "artist" {
+            col().w_full().gap(10.0).child(shelf_title(s, &format!("{key}#top"), s.lang.t("Popular", "Populares"), 0, false, pad)).child(list)
+        } else {
+            list
+        });
+    }
+    for (i, sec) in page.sections.iter().enumerate() {
+        let sec = &Section { title: shelf_name(l, sec, page), ..sec.clone() };
+        out = out.child(if page.kind == "page" && sec.items.iter().all(|x| x.kind == "page") { genre_grid(s, key, sec, i + 1, size) } else { shelf(s, key, sec, i + 1, size) });
+    }
+    out
+}
+
+/// The title of a shelf of an artist or album page, in the window's language (the backend
+/// names them in English). Home and genre shelves keep Spotify's own titles.
+fn shelf_name(l: Lang, sec: &Section, page: &Page) -> String {
+    let first = |p: &Page| p.subtitle.split(", ").next().unwrap_or("").to_string();
+    let t = match sec.key.as_str() {
+        "popular" => l.t("Popular releases", "Lanzamientos populares"),
+        "albums" => l.t("Albums", "Álbumes"),
+        "singles" => l.t("Singles and EPs", "Sencillos y EP"),
+        "compilations" => l.t("Compilations", "Compilados"),
+        "related" => l.t("Fans also like", "A sus fans también les gusta"),
+        "discovered" => l.t("Discovered on", "Descubierto en"),
+        "appears" => l.t("Appears on", "Aparece en"),
+        "artists" => l.t("Artists", "Artistas"),
+        "featuring" => return format!("{} {}", l.t("Featuring", "Con"), page.title),
+        "more" => return format!("{} {}", l.t("More by", "Más de"), first(page)),
+        _ => return sec.title.clone(),
+    };
+    t.to_string()
+}
+
+/// LOADING, or what went wrong with TRY AGAIN.
+fn state_line(s: &State, key: &str, load: Option<&Load>, pad: f32) -> El {
+    let l = s.lang;
+    let (msg, failed) = match load {
+        Some(Load::Failed(e)) if e == "profile" => (l.t("PROFILES ARE NOT IN SPOTSEEK YET.", "LOS PERFILES TODAVÍA NO ESTÁN EN SPOTSEEK.").to_string(), false),
+        Some(Load::Failed(e)) => (format!("{} {}", l.t("SPOTIFY DID NOT ANSWER:", "SPOTIFY NO RESPONDIÓ:"), e.to_uppercase()), true),
+        _ => (l.t("LOADING…", "CARGANDO…").to_string(), false),
+    };
+    let mut r = col().key(format!("ex-state-{key}")).w_full().px(pad).gap(14.0)
+        .child(text(msg).font(mono(13.0, 600.0)).color(if failed { red() } else { muted() }).wrap().w_full());
+    if failed {
+        let k = key.to_string();
+        r = r.child(row().child(button("ex-retry", l.t("TRY AGAIN", "PROBAR DE NUEVO"), false).on_press(move |s: &mut State| {
+            s.explore.pages.remove(&k);
+            s.explore.load(&k);
+            if k == HOME {
+                s.explore.pages.remove(BROWSE);
+                s.explore.load(BROWSE);
+            }
+        })));
+    }
+    r
+}
+
+/// A picture: the image when it is here, a faint block while it loads, else a block in a
+/// poster colour with the first letter.
+fn pic(s: &State, key: String, url: &str, title: &str, side: f32, round: bool, seed: usize) -> El {
+    let b = el().key(key).size(side, side).clip_rounded(if round { side / 2.0 } else { 0.0 });
+    let cover = if url.is_empty() { Some(Cover::None) } else { s.explore.image(url).map(|p| s.media.cover("", &p)) };
+    match cover {
+        Some(Cover::Ready(px)) => b.pixels_fit(&px, SurfaceFit::Fill),
+        None | Some(Cover::Loading) => b.fill(ink().alpha(0.08)),
+        Some(Cover::None) => {
+            let letter = title.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+            b.fill(stripe(seed)).center().child(text(letter).font(display(side * 0.42)).color(ink()))
+        }
+    }
+}
+
+fn kind_label(l: Lang, kind: &str) -> &'static str {
+    match kind {
+        "track" => l.t("SONG", "CANCIÓN"),
+        "album" => l.t("ALBUM", "ÁLBUM"),
+        "artist" => l.t("ARTIST", "ARTISTA"),
+        "playlist" => "PLAYLIST",
+        "user" => l.t("PROFILE", "PERFIL"),
+        _ => l.t("GENRE", "GÉNERO"),
+    }
+}
+
+/// The title of a shelf: a block in a poster colour and the words, with ALL or LESS.
+fn shelf_title(s: &State, id: &str, title: &str, i: usize, more: bool, pad: f32) -> El {
+    let l = s.lang;
+    let open = s.explore.expanded.contains(id);
+    let mut r = row().key(format!("st-{id}")).w_full().px(pad).gap(12.0).center_y()
+        .child(el().size(14.0, 14.0).fill(stripe(i)))
+        .child(text(title.to_uppercase()).font(display(26.0)).color(ink()).truncate().shrink().min_w(0.0))
+        .child(el().grow(1.0).h(2.0).fill(ink().alpha(0.15)));
+    if more {
+        let id = id.to_string();
+        r = r.child(link_text(&format!("all-{id}"), if open { l.t("LESS", "MENOS") } else { l.t("ALL →", "TODO →") }).on_press(move |s: &mut State| {
+            if !s.explore.expanded.remove(&id) {
+                s.explore.expanded.insert(id.clone());
+            }
+        }));
+    }
+    r
+}
+
+/// The card width of a shelf: in a narrow window part of a third card shows, so the shelf
+/// looks like what it is (a row that scrolls sideways).
+fn card_w(size: [f32; 2]) -> f32 {
+    let w = size[0] - ex_pad(size) * 2.0;
+    if tight(size) { (w / 2.35).floor() } else if vertical(size) { 150.0 } else { 168.0 }
+}
+
+/// The card width of a grid: the cards fill the width.
+fn grid_w(size: [f32; 2]) -> f32 {
+    let w = size[0] - ex_pad(size) * 2.0;
+    let cols = ((w + 14.0) / (card_w(size) + 14.0)).floor().max(2.0);
+    ((w - 14.0 * (cols - 1.0)) / cols).floor()
+}
+
+/// A row of cards that scrolls sideways, or all of them in a grid.
+fn shelf(s: &State, screen: &str, sec: &Section, i: usize, size: [f32; 2]) -> El {
+    let pad = ex_pad(size);
+    let id = format!("{screen}#{}", sec.key.clone() + &sec.title);
+    let w = card_w(size);
+    let open = s.explore.expanded.contains(&id);
+    let gap = 14.0;
+    let fits = (((size[0] - pad * 2.0) + gap) / (w + gap)).floor().max(1.0) as usize;
+    let title = shelf_title(s, &id, &sec.title, i, sec.items.len() > fits, pad);
+    let body = if open {
+        let mut g = row().w_full().px(pad).gaps(18.0, gap).flex_wrap();
+        for (j, it) in sec.items.iter().enumerate() {
+            g = g.child(card(s, &id, j, it, grid_w(size)));
+        }
+        g
+    } else {
+        let mut r = row().gap(gap).px(pad);
+        for (j, it) in sec.items.iter().enumerate() {
+            r = r.child(card(s, &id, j, it, w));
+        }
+        row().key(format!("shelf-{id}")).w_full().scroll_x().child(r)
+    };
+    col().key(format!("sec-{id}")).w_full().gap(14.0)
+        .transition(Transition::offset(0.0, 18.0).combined(Transition::opacity()))
+        .enter_delay((i as f32 * 0.05).min(0.4))
+        .child(title).child(body)
+}
+
+fn card(s: &State, shelf: &str, j: usize, it: &Item, w: f32) -> El {
+    let l = s.lang;
+    let round = it.kind == "artist" || it.kind == "user";
+    let sub = if it.subtitle.is_empty() { kind_label(l, &it.kind).to_string() } else { it.subtitle.to_uppercase() };
+    let sub = if it.year > 0 && it.kind == "album" { format!("{} · {sub}", it.year) } else { sub };
+    let (uri, album) = (it.uri.clone(), it.album.clone());
+    let mut c = col().key(format!("card-{shelf}-{j}")).w(w).gap(6.0).cursor(Cursor::Pointer).role("link").label(&it.title)
+        .on_press(move |s: &mut State| s.explore.open_item(&uri, &album))
+        .child(pic(s, format!("pic-{shelf}-{j}"), &it.image, &it.title, w, round, j))
+        .child(text(it.title.to_uppercase()).font(mono(13.0, 700.0)).color(ink()).wrap().max_lines(2).w_full())
+        .child(text(sub).font(mono(11.0, 500.0)).color(muted()).truncate().w_full());
+    if it.kind == "track" {
+        let uri = it.uri.clone();
+        c = c.child(small_button(&format!("dl-{shelf}-{j}"), l.t("DOWNLOAD ↓", "DESCARGAR ↓")).on_press(move |s: &mut State| s.explore_download(&uri)));
+    }
+    c
+}
+
+fn small_button(key: &str, label: &str) -> El {
+    row().key(key).h(24.0).px(8.0).center().border(2.0, ink()).cursor(Cursor::Pointer).role("button").label(label)
+        .hover(yellow())
+        .child(text(label.to_string()).font(mono(11.0, 700.0)).color(ink()))
+}
+
+/// Genre and mood cards: a block in the genre's colour with its name.
+fn genre_grid(s: &State, screen: &str, sec: &Section, i: usize, size: [f32; 2]) -> El {
+    let pad = ex_pad(size);
+    let id = format!("{screen}#{}", sec.key.clone() + &sec.title);
+    let open = s.explore.expanded.contains(&id);
+    let gap = 12.0;
+    let avail = size[0] - pad * 2.0;
+    let cols = if tight(size) { 2.0 } else { ((avail + gap) / (190.0 + gap)).floor().max(2.0) };
+    let w = ((avail - gap * (cols - 1.0)) / cols).floor();
+    let shown = if open { sec.items.len() } else { (cols as usize) * 3 };
+    let mut g = row().w_full().px(pad).gaps(gap, gap).flex_wrap();
+    for (j, it) in sec.items.iter().take(shown).enumerate() {
+        let fill = hex(&it.color).unwrap_or_else(|| stripe(j));
+        let uri = it.uri.clone();
+        g = g.child(col().key(format!("genre-{id}-{j}")).size(w, (w * 0.56).round()).px(12.0).py(12.0).fill(fill).cursor(Cursor::Pointer).role("link").label(&it.title)
+            .hover(ink())
+            .on_press(move |s: &mut State| s.explore.open_item(&uri, ""))
+            .child(text(it.title.to_uppercase()).font(display(if w < 170.0 { 20.0 } else { 24.0 })).color(paper()).wrap().max_lines(2).w_full()));
+    }
+    col().key(format!("sec-{id}")).w_full().gap(14.0)
+        .transition(Transition::offset(0.0, 18.0).combined(Transition::opacity()))
+        .enter_delay((i as f32 * 0.05).min(0.4))
+        .child(shelf_title(s, &id, &sec.title, i, sec.items.len() > shown || open, pad))
+        .child(g)
+}
+
+fn search_results(s: &State, key: &str, page: &Page, size: [f32; 2], mut out: El) -> El {
+    let l = s.lang;
+    let pad = ex_pad(size);
+    let filter = FILTERS[s.explore.filter.min(FILTERS.len() - 1)];
+    if page.sections.is_empty() {
+        return out.child(text(l.t("NOTHING FOUND", "NO SE ENCONTRÓ NADA")).font(mono(13.0, 600.0)).color(muted()).w_full().px(pad));
+    }
+    for (i, sec) in page.sections.iter().enumerate() {
+        if filter != "all" && sec.key != filter {
+            continue;
+        }
+        let title = match sec.key.as_str() {
+            "top" => l.t("Top results", "Lo más buscado"),
+            "tracks" => l.t("Songs", "Canciones"),
+            "artists" => l.t("Artists", "Artistas"),
+            "albums" => l.t("Albums", "Álbumes"),
+            "playlists" => "Playlists",
+            "featured" => l.t("Featuring", "Con esto"),
+            "users" => l.t("Profiles", "Perfiles"),
+            "genres" => l.t("Genres and moods", "Géneros y climas"),
+            _ => "",
+        };
+        let sec = Section { title: if title.is_empty() { sec.title.clone() } else { title.into() }, ..sec.clone() };
+        if sec.key == "tracks" {
+            // Songs are a list; ALL shows the five best, the filter shows every one.
+            let n = if filter == "tracks" { sec.items.len() } else { 5 };
+            let p = Page { tracks: sec.items.iter().take(n).cloned().collect(), kind: "search".into(), ..Default::default() };
+            out = out.child(col().key(format!("sec-{key}-tracks")).w_full().gap(10.0)
+                .transition(Transition::offset(0.0, 18.0).combined(Transition::opacity()))
+                .enter_delay((i as f32 * 0.05).min(0.4))
+                .child(shelf_title(s, &format!("{key}#tracks"), &sec.title, i, false, pad))
+                .child(track_list(s, key, &p, size)));
+        } else if sec.key == "genres" {
+            out = out.child(genre_grid(s, key, &sec, i, size));
+        } else if filter != "all" {
+            // One kind: all of it, in a grid.
+            let id = format!("{key}#{}", sec.key.clone() + &sec.title);
+            let w = grid_w(size);
+            let mut g = row().w_full().px(pad).gaps(18.0, 14.0).flex_wrap();
+            for (j, it) in sec.items.iter().enumerate() {
+                g = g.child(card(s, &id, j, it, w));
+            }
+            out = out.child(g);
+        } else {
+            out = out.child(shelf(s, key, &sec, i, size));
+        }
+    }
+    out
+}
+
+/// The top of an artist, album, playlist or genre page.
+fn header(s: &State, page: &Page, size: [f32; 2]) -> El {
+    let l = s.lang;
+    let v = vertical(size);
+    let pad = ex_pad(size);
+    let round = page.kind == "artist";
+    let side = if tight(size) { 104.0 } else if v { 150.0 } else { 210.0 };
+    let title_size = if tight(size) { 30.0 } else if v { 40.0 } else { 58.0 };
+    let label = text(kind_label(l, &page.kind)).font(mono(12.0, 700.0)).color(muted());
+    let title = text(page.title.to_uppercase()).key("ex-title").font(display(title_size)).color(ink()).wrap().max_lines(3).w_full();
+    let mut facts = col().w_full().gap(6.0);
+    if !page.subtitle.is_empty() {
+        let sub = if page.subtitle == "Verified artist" { l.t("VERIFIED ARTIST", "ARTISTA VERIFICADO").to_string() } else { page.subtitle.to_uppercase() };
+        facts = facts.child(text(sub).font(mono(14.0, 700.0)).color(ink()).wrap().max_lines(2).w_full());
+    }
+    for st in &page.stats {
+        facts = facts.child(text(stat_text(l, st).to_uppercase()).font(mono(12.0, 600.0)).color(muted()).wrap().w_full());
+    }
+    if !page.about.is_empty() {
+        facts = facts.child(text(page.about.clone()).font(mono(12.0, 500.0)).color(ink()).wrap().max_lines(if v { 4 } else { 3 }).w_full());
+    }
+    let mut buttons = row().gaps(10.0, 10.0).flex_wrap().pt(4.0);
+    if page.kind == "album" || page.kind == "playlist" {
+        let uri = page.uri.clone();
+        buttons = buttons.child(button("ex-download", l.t("DOWNLOAD ALL ↓", "DESCARGAR TODO ↓"), true).on_press(move |s: &mut State| s.explore_download(&uri)));
+    }
+    if let Some(link) = crate::explore::web_link(&page.uri) {
+        buttons = buttons.child(button("ex-spotify", l.t("OPEN IN SPOTIFY ↗", "ABRIR EN SPOTIFY ↗"), false).on_press_tx(move |_: &mut State, tx: &mut Tx| {
+            let _ = tx.open_url(&link);
+        }));
+    }
+    let picture = if page.image.is_empty() && page.kind == "page" { el() } else { pic(s, format!("ex-cover-{}", page.uri), &page.image, &page.title, side, round, 0) };
+    let block = if tight(size) {
+        col().w_full().gap(12.0)
+            .child(row().w_full().gap(14.0).center_y().child(picture).child(col().grow(1.0).min_w(0.0).gap(4.0).child(label).child(title)))
+            .child(facts).child(buttons)
+    } else {
+        row().w_full().gap(if v { 18.0 } else { 28.0 })
+            .child(picture)
+            .child(col().grow(1.0).min_w(0.0).gap(8.0).child(label).child(title).child(facts).child(buttons))
+    };
+    block.key("ex-header").px(pad).transition(Transition::offset(0.0, 12.0).combined(Transition::opacity()))
+}
+
+/// The engine's stats are English ("28,350,251 monthly listeners"); the Spanish window says them in Spanish.
+fn stat_text(l: Lang, st: &str) -> String {
+    if !l.es() {
+        return st.to_string();
+    }
+    st.replace("monthly listeners", "oyentes por mes").replace("followers", "seguidores").replace("saves", "guardados").replace("tracks", "canciones").replace("single", "sencillo").replace("compilation", "compilado").replace("album", "álbum")
+}
+
+/// Tracks as rows: cover, title and artists, BPM and key (when the playlist has them),
+/// length, DOWNLOAD. A press on a row opens its album.
+fn track_list(s: &State, screen: &str, page: &Page, size: [f32; 2]) -> El {
+    let l = s.lang;
+    let pad = ex_pad(size);
+    let wide = !tight(size);
+    let is_album = page.kind == "album";
+    let mut list = col().key(format!("tracks-{screen}")).w_full().px((pad - 8.0).max(0.0));
+    for (i, t) in page.tracks.iter().enumerate() {
+        let mark = !s.explore.highlight.is_empty() && s.explore.highlight == t.uri;
+        let lead = if is_album {
+            row().size(36.0, 36.0).center().child(text(format!("{}", i + 1)).font(mono(13.0, 600.0)).color(muted()))
+        } else {
+            pic(s, format!("tp-{screen}-{i}"), &t.image, &t.title, 36.0, false, i)
+        };
+        // The room for the names: the row less what is beside them. A longer title moves.
+        let mut beside = 16.0 + 36.0 + 12.0 + 30.0 + 12.0;
+        if t.secs > 0 {
+            beside += 44.0 + 12.0;
+        }
+        if t.bpm > 0.0 && wide {
+            beside += 62.0 + 12.0;
+        }
+        if !t.key.is_empty() && wide {
+            beside += 12.0 + 16.0 + mono_w(&t.key, 11.0);
+        }
+        let names_w = (size[0] - (pad - 8.0).max(0.0) * 2.0 - beside).max(60.0);
+        let mut names = col().grow(1.0).min_w(0.0).gap(2.0)
+            .child(ticker(&format!("tt-{screen}-{i}"), &t.title.to_uppercase(), names_w, 13.0, 700.0, ink(), false));
+        let mut sub = t.subtitle.to_uppercase();
+        if t.plays > 0 && wide {
+            sub = format!("{sub} · {} {}", short_count(t.plays), l.t("PLAYS", "REPRODUCCIONES"));
+        }
+        if !sub.is_empty() {
+            names = names.child(text(sub).font(mono(11.0, 500.0)).color(muted()).truncate().w_full());
+        }
+        let mut r = row().key(format!("tr-{screen}-{i}")).w_full().h(52.0).px(8.0).gap(12.0).center_y()
+            .fill(if mark { yellow() } else { Color::TRANSPARENT })
+            .hover(if mark { yellow() } else { ink().alpha(0.06) })
+            .child(lead).child(names);
+        if t.bpm > 0.0 && wide {
+            r = r.child(text(format!("{:.0} BPM", t.bpm)).font(mono(11.0, 700.0)).color(ink()).w(62.0).align(Align::End));
+        }
+        if !t.key.is_empty() && wide {
+            r = r.child(row().h(20.0).px(6.0).center().border(2.0, ink()).child(text(t.key.clone()).font(mono(11.0, 700.0)).color(ink())));
+        }
+        if t.secs > 0 {
+            r = r.child(text(clock(t.secs as f64)).font(mono(12.0, 600.0)).color(muted()).w(44.0).align(Align::End));
+        }
+        let uri = t.uri.clone();
+        r = r.child(row().key(format!("trdl-{screen}-{i}")).size(30.0, 30.0).center().border(2.0, ink()).cursor(Cursor::Pointer).role("button").label(l.t("Download", "Descargar"))
+            .hover(red())
+            .on_press(move |s: &mut State| s.explore_download(&uri))
+            .child(text("↓").font(mono(15.0, 700.0)).color(ink())));
+        if !is_album {
+            let (uri, album) = (t.uri.clone(), t.album.clone());
+            r = r.cursor(Cursor::Pointer).on_press(move |s: &mut State| s.explore.open_item(&uri, &album));
+        }
+        list = list.child(r);
+    }
+    list
+}
+
+/// 1019558711 → "1.0B"; 395931 → "396K".
+fn short_count(n: u64) -> String {
+    match n {
+        0..=999 => n.to_string(),
+        1_000..=999_999 => format!("{:.0}K", n as f64 / 1e3),
+        1_000_000..=999_999_999 => format!("{:.1}M", n as f64 / 1e6),
+        _ => format!("{:.1}B", n as f64 / 1e9),
+    }
+}

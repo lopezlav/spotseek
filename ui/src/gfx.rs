@@ -20,9 +20,9 @@ pub const HEADLINE: u32 = 1;
 pub const BAR: u32 = 2;
 
 /// The headline words, as lines. The index is the `word` in the headline's effect data.
-pub const WORDS_PER_LANG: usize = 7;
+pub const WORDS_PER_LANG: usize = 8;
 /// The English words, then the same words in Spanish.
-pub const WORDS: [&[&str]; 14] = [
+pub const WORDS: [&[&str]; 16] = [
     &["PASTE A", "SPOTIFY LINK."],
     &["SEARCHING"],
     &["DOWNLOADING"],
@@ -30,6 +30,7 @@ pub const WORDS: [&[&str]; 14] = [
     &["DONE."],
     &["FAILED."],
     &["ALREADY", "DOWNLOADED."],
+    &["EXPLORE."],
     &["PEGÁ UN LINK", "DE SPOTIFY."],
     &["BUSCANDO"],
     &["DESCARGANDO"],
@@ -37,6 +38,7 @@ pub const WORDS: [&[&str]; 14] = [
     &["LISTO."],
     &["FALLÓ."],
     &["YA LO", "TENÉS."],
+    &["EXPLORÁ."],
 ];
 pub const W_PASTE: f32 = 0.0;
 pub const W_SEARCHING: f32 = 1.0;
@@ -45,6 +47,7 @@ pub const W_CONVERTING: f32 = 3.0;
 pub const W_DONE: f32 = 4.0;
 pub const W_FAILED: f32 = 5.0;
 pub const W_HAVE: f32 = 6.0;
+pub const W_EXPLORE: f32 = 7.0;
 
 /// Seconds a word takes to melt into the next.
 pub const MORPH: f64 = 1.5;

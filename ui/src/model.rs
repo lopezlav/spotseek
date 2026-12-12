@@ -13,6 +13,7 @@ use crate::account::{self, Account, Check};
 use crate::backend::{self, Cand, Event, Run};
 use crate::i18n::Lang;
 use crate::gfx;
+use crate::explore::Explore;
 use crate::history::{self, History, Library, SavedTrack, Session};
 use crate::media::Media;
 use crate::notes::{self, Level, Note};
@@ -302,6 +303,8 @@ pub struct State {
     /// A newer Spotseek: the banner on the paste screen, and the update as it goes.
     pub update: Up,
     pub media: Media,
+    /// The Explore tab: Spotify's pages, with no account.
+    pub explore: Explore,
 }
 
 impl State {
@@ -311,6 +314,7 @@ impl State {
         let demo = std::env::var_os("SPOTSEEK_DEMO").is_some_and(|v| v != "0");
         let persist = handle.is_some() && !demo;
         let wake = handle.clone();
+        let explore = Explore::new(handle.clone(), Lang::from_setting(&settings.lang).es());
         // Tests and headless scenes (no handle) never open a sound output.
         let media = if handle.is_some() {
             Media::new(move || {
@@ -379,11 +383,23 @@ impl State {
             hover_started: None,
             update: Up::None,
             media,
+            explore,
         }
     }
 
     /// Cmd-V with no field focused: the text becomes the link.
     pub fn paste(&mut self, text: &str) {
+        if self.phase == Phase::Idle && self.explore.open && !self.settings_open {
+            // In Explore a pasted link opens its page; any other text is a search.
+            match crate::explore::uri_of_link(text) {
+                Some(uri) => self.explore.open_item(&uri, ""),
+                None => {
+                    self.explore.query.replace_text(text.trim());
+                    self.explore.search();
+                }
+            }
+            return;
+        }
         if self.phase == Phase::Idle && !self.settings_open {
             self.show_history = false;
             self.link.replace_text(text.trim());
@@ -405,6 +421,28 @@ impl State {
     /// The pasted text as a Spotify link, or None.
     pub fn link_url(&self) -> Option<String> {
         spotify_link(&self.link.text)
+    }
+
+    /// Explore's DOWNLOAD: the item's link goes to the paste screen and starts.
+    pub fn explore_download(&mut self, uri: &str) {
+        let Some(link) = crate::explore::web_link(uri) else { return };
+        if self.phase == Phase::Running {
+            return;
+        }
+        self.link = TextEdit::new(&link);
+        self.explore.hide();
+        self.start();
+    }
+
+    /// The PASTE and EXPLORE tabs.
+    pub fn set_tab(&mut self, explore: bool) {
+        if explore {
+            self.show_history = false;
+            self.open = None;
+            self.explore.show();
+        } else {
+            self.explore.hide();
+        }
     }
 
     /// Starts a session for the pasted link.
@@ -1466,6 +1504,7 @@ impl State {
 
     fn headline_en(&self) -> [f32; 4] {
         match self.phase {
+            Phase::Idle if self.explore.open && !self.show_history => [gfx::W_EXPLORE, 0.0, 0.0, 0.0],
             Phase::Idle => {
                 let has_text = !self.link.text.trim().is_empty();
                 let ok = self.link_url().is_some();

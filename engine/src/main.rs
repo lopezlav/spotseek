@@ -9,9 +9,13 @@
 //! prints `{"ok":true}` or `{"ok":false,"reason":"INVALIDPASS","message":"…"}`.
 //!
 //! `spotseek-backend --latest` and `--update`: the newest release, and installing it (`update.rs`).
+//!
+//! `spotseek-backend --explore [--cache DIR] [--lang es]`: Spotify search and pages for the
+//! Explore screen, one JSON request and answer per line (`explore.rs`).
 
 mod convert;
 mod events;
+mod explore;
 mod pipeline;
 mod rank;
 mod slsk;
@@ -43,6 +47,7 @@ const HELP: &str = "spotseek-backend --cli <spotify-url> -o <dir> [options]
 
 spotseek-backend --cli --check-login --user NAME   (password on stdin)
 spotseek-backend --latest | --update               (the newest release; install it)
+spotseek-backend --explore [--cache DIR] [--lang L] (Spotify pages, JSON lines on stdin/stdout)
 ";
 
 #[derive(Default, Debug, PartialEq)]
@@ -236,6 +241,13 @@ fn main() {
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio");
         let code = rt.block_on(async { if cmd == "--latest" { update::latest().await } else { update::update().await } });
         std::process::exit(code);
+    }
+    if raw.first().map(String::as_str) == Some("--explore") {
+        let flag = |name: &str| raw.iter().position(|a| a == name).and_then(|i| raw.get(i + 1)).cloned();
+        let cache = flag("--cache").map(PathBuf::from).or_else(|| default_state_dir().map(|d| d.join("explore"))).unwrap_or_else(|| PathBuf::from("explore"));
+        let lang = flag("--lang").unwrap_or_else(|| "en".into());
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio");
+        std::process::exit(rt.block_on(explore::serve(cache, lang)));
     }
     let args = match parse_args(&raw) {
         Ok(a) => a,

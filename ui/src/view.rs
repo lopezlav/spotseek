@@ -17,6 +17,9 @@ use crate::model::{Detail, Phase, State, TState, Track};
 use crate::notes::Level;
 use crate::update::Up;
 
+#[path = "explore_view.rs"]
+mod explore_view;
+
 // ------------------------------------------------------------------ look
 
 fn c(s: &str) -> Color {
@@ -118,6 +121,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let size = cx.layout_size("root").unwrap_or([1100.0, 760.0]);
     let body = match s.phase {
         Phase::Idle if s.show_history => history_screen(s, size),
+        Phase::Idle if s.explore.open => explore_view::explore(s, size),
         Phase::Idle => idle(s, size),
         Phase::Running | Phase::Failed => working(s, size),
         Phase::Done => poster(s, size),
@@ -222,12 +226,13 @@ fn idle(s: &State, size: [f32; 2]) -> El {
     };
     let hint_el = text(hint).key("hint").font(mono(12.0, 500.0)).color(hint_color);
     let hint_el = if v { hint_el.w_full().wrap().align(Align::Center) } else { hint_el };
-    let mut page = col().key("idle").w_full().h_full().px(pad).pt(if v { 22.0 } else { 36.0 }).pb(14.0).gap(18.0);
+    let mut page = col().key("idle").w_full().h_full().px(pad).pt(if v { 12.0 } else { 22.0 }).pb(14.0).gap(18.0)
+        .child(row().key("idle-top").w_full().child(explore_view::tabs(s)));
     if s.update != Up::None {
         page = page.child(update_banner(s, size));
     }
     page
-        .child(headline(s, l.t("Paste a Spotify link", "Pegá un link de Spotify")).grow(1.0).min_h(if v { 90.0 } else { 160.0 }))
+        .child(headline(s, l.t("Paste a Spotify link", "Pegá un link de Spotify")).grow(1.0).min_h(if !v { 160.0 } else if size[1] < 600.0 { 56.0 } else { 90.0 }))
         .child(row().w_full().center().gap(18.0).pt(10.0)
             .child(col().w(field_w).gap(6.0).child(field).child(underline))
             .child(go))

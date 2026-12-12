@@ -43,6 +43,13 @@
 - `ui/` is the app window (Rust, Rune). It runs the engine (`engine/`, Rust) as its backend:
   `spotseek-backend --cli <url> -o <dir> --events --ask [--manual]`. See the README, "The app window".
 - The Go code (`main.go`, `internal/`, `cmd/`) is only the Mixxx server now; the app does not use it.
+- Explore (the EXPLORE tab) needs no Spotify account: `spotseek-backend --explore` uses the anonymous
+  token of Spotify's embed page and the web player's GraphQL queries (`engine/src/explore.rs`). The
+  query hashes change when Spotify ships a new web player; the backend finds the new ones by itself
+  and keeps them in `<config>/explore/queries.json`. Profiles and a personal home are not built yet
+  (they may need a Spotify sign-in or the app's own Spotify keys). `SPOTSEEK_EXPLORE=1` opens the
+  tab at launch; `SPOTSEEK_EXPLORE=spotify:artist:…` (or `search:words`) opens that screen. Scenes: `explore`, `explore-search`, `explore-artist`, `explore-album`,
+  `explore-playlist` (pages from `ui/testdata/explore/`, no network).
 - Headless screens: `cd ui && cargo run --release -- --snap out.png --scene <name>` (`--list-scenes`).
   `SPOTSEEK_LANG=es` renders the Spanish text.
 - Texts are in English and Spanish (`Lang::t(en, es)`). Spanish is neutral with "vos":
