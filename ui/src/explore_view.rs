@@ -360,7 +360,7 @@ fn songs_of(s: &State, items: &[Item], cover: &str) -> (Arc<Vec<Song>>, Vec<Opti
     let mut songs = Vec::new();
     let mut at = Vec::with_capacity(items.len());
     for t in items {
-        let path = if t.kind == "track" { s.have_track(&t.uri, &t.subtitle, &t.title) } else { None };
+        let path = if t.kind == "track" { s.have_item(t) } else { None };
         at.push(path.map(|path| {
             songs.push(Song { path, title: t.title.clone(), artist: t.subtitle.clone(), image: if t.image.is_empty() { cover.to_string() } else { t.image.clone() }, secs: t.secs, album: t.album.clone() });
             songs.len() - 1
@@ -533,7 +533,7 @@ fn header(s: &State, page: &Page, size: [f32; 2]) -> El {
     for st in &page.stats {
         facts = facts.child(text(stat_text(l, st).to_uppercase()).font(mono(12.0, 600.0)).color(muted()).wrap().w_full());
     }
-    let had = page.tracks.iter().filter(|t| s.have_track(&t.uri, &t.subtitle, &t.title).is_some()).count();
+    let had = page.tracks.iter().filter(|t| s.have_item(t).is_some()).count();
     if had > 0 && page.kind != "artist" {
         let msg = if had == page.tracks.len() {
             l.t("✓ ALL ALREADY DOWNLOADED", "✓ YA DESCARGASTE TODAS").to_string()

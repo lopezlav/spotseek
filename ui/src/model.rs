@@ -394,7 +394,12 @@ impl State {
     /// Cmd-V with no field focused: the text becomes the link.
     pub fn paste(&mut self, text: &str) {
         if self.phase == Phase::Idle && self.explore.open && !self.settings_open {
-            // In Explore a pasted link opens its page; any other text is a search.
+            // In Explore a pasted link opens its page; any other text is a search. A YouTube
+            // link has no page: it downloads.
+            if let Some(id) = crate::explore::youtube_id(text) {
+                self.explore_download(&format!("youtube:video:{id}"));
+                return;
+            }
             match crate::explore::uri_of_link(text) {
                 Some(uri) => self.explore.open_item(&uri, ""),
                 None => {
@@ -514,6 +519,16 @@ impl State {
     pub fn have_track(&self, uri: &str, artists: &str, title: &str) -> Option<String> {
         let id = uri.strip_prefix("spotify:track:").or_else(|| uri.strip_prefix("youtube:video:"))?;
         self.have.lock().unwrap().as_ref()?.find_exact(id, artists, title).map(str::to_string)
+    }
+
+    /// The file of an Explore result. A YouTube video (an upload, a music video) counts only
+    /// when that video was downloaded: a song with the same names can be another version.
+    pub fn have_item(&self, t: &crate::explore::Item) -> Option<String> {
+        if t.note.is_empty() {
+            return self.have_track(&t.uri, &t.subtitle, &t.title);
+        }
+        let id = t.uri.strip_prefix("youtube:video:")?;
+        self.have.lock().unwrap().as_ref()?.find_id(id).map(str::to_string)
     }
 
     /// Starts a session for the pasted link.
@@ -1850,6 +1865,21 @@ mod tests {
         assert!(!s.tracks[0].previewable());
         s.apply(ev(r#"{"ev":"track","i":0,"state":"yt_download","source":"youtube"}"#));
         assert!(s.detail_of("c0").unwrap().path.is_empty());
+    }
+
+    #[test]
+    fn a_youtube_upload_is_downloaded_only_as_that_video() {
+        use crate::explore::Item;
+        let s = State::new(None);
+        let h = History { sessions: vec![crate::history::Session { tracks: vec![
+            SavedTrack { artist: "Bicep".into(), title: "Glue".into(), id: "2aJDlirz6v2a4HREki98cP".into(), state: "done".into(), path: file!().into(), ..Default::default() },
+            SavedTrack { artist: "Bicep".into(), title: "Glue (Night Edit)".into(), id: "upload00001".into(), state: "done".into(), path: file!().into(), ..Default::default() },
+        ], ..Default::default() }] };
+        *s.have.lock().unwrap() = Some(Library::scan(&h, "/nonexistent"));
+        let yt = |id: &str, title: &str, note: &str| Item { kind: "track".into(), uri: format!("youtube:video:{id}"), title: title.into(), subtitle: "Bicep".into(), note: note.into(), source: "youtube".into(), ..Default::default() };
+        assert!(s.have_item(&yt("lXc8EHmFXOM", "Glue", "")).is_some(), "the song of the release is the Spotify song");
+        assert!(s.have_item(&yt("upload00002", "Glue", "video")).is_none(), "an upload with the same names can be another version");
+        assert!(s.have_item(&yt("upload00001", "Something else", "video")).is_some(), "the video that was downloaded");
     }
 
     /// A real run of the engine for a YouTube link (Explore's DOWNLOAD of a YouTube result).

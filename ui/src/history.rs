@@ -195,6 +195,12 @@ impl Library {
         self.by_full.get(&full_key(artist, title)).map(String::as_str)
     }
 
+    /// The file with this Spotify or YouTube id. A YouTube upload is found only like this: the
+    /// same names can be another version (an edit, an extended cut).
+    pub fn find_id(&self, id: &str) -> Option<&str> {
+        self.by_id.get(id).filter(|_| !id.is_empty()).map(String::as_str)
+    }
+
     /// A library with these files (scenes and tests): (Spotify id, path).
     pub fn with_ids(ids: &[(&str, &str)]) -> Library {
         Library { by_id: ids.iter().map(|(i, p)| (i.to_string(), p.to_string())).collect(), ..Default::default() }
@@ -213,6 +219,8 @@ mod tests {
         assert!(lib.find_exact("", "BICEP", "opal").is_some());
         assert!(lib.find_exact("", "Bicep", "Opal - Four Tet Remix").is_none(), "a remix is another track");
         assert!(lib.find("", "Bicep", "Opal - Four Tet Remix").is_some(), "the download check stays as it was");
+        assert_eq!(lib.find_id("abc"), lib.find_exact("abc", "", ""));
+        assert!(lib.find_id("").is_none() && lib.find_id("other").is_none(), "an id finds only its own file");
     }
 
     #[test]
