@@ -8,8 +8,8 @@
 # How it differs from Spotseek.app:
 # - Its own name, bundle id and icon (blue, with a DEV tag), so the Dock and Cmd-Tab show which is which.
 # - Its own data folder: ~/Library/Application Support/Spotseek Dev (settings, history, logs).
-#   The first install copies the settings of the real app (download folder, Soulseek user name),
-#   so the Soulseek password comes from the same Keychain item.
+#   The first install copies the settings (download folder, Soulseek user name, so the password
+#   comes from the same Keychain item) and the history of the real app.
 # - No update check: the updater would replace it with the released version.
 # - One Soulseek account can be online in one place only: do not download in both apps at once.
 set -euo pipefail
@@ -62,12 +62,15 @@ pb "Add :LSEnvironment:SPOTSEEK_CONFIG_DIR string $DATA"
 pb "Add :LSEnvironment:SPOTSEEK_NO_UPDATE_CHECK string 1"
 codesign --force --deep --sign - "$OUT"
 
-# The first time: the real app's settings (not its history).
-if [ ! -e "$DATA/settings.json" ] && [ -e "$REAL_DATA/settings.json" ]; then
-  mkdir -p "$DATA"
-  cp "$REAL_DATA/settings.json" "$DATA/settings.json"
-  echo "Copied the settings of Spotseek to $DATA"
-fi
+# The first time: a copy of the real app's settings and history (so Explore knows what is
+# already downloaded). They are copies: what the dev app writes does not reach the real app.
+mkdir -p "$DATA"
+for f in settings.json history.json; do
+  if [ ! -e "$DATA/$f" ] && [ -e "$REAL_DATA/$f" ]; then
+    cp "$REAL_DATA/$f" "$DATA/$f"
+    echo "Copied $f of Spotseek to $DATA"
+  fi
+done
 
 # Quit the dev app if it runs (only the dev app: it has its own bundle id).
 osascript -e "tell application id \"$ID\" to quit" >/dev/null 2>&1 || true

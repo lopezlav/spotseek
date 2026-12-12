@@ -128,6 +128,13 @@ pub fn key(artist: &str, title: &str) -> String {
 pub struct Library {
     by_key: HashMap<String, String>,
     by_id: HashMap<String, String>,
+    /// Artist and the full title ("Opal - Four Tet Remix" is not "Opal"), for Explore.
+    by_full: HashMap<String, String>,
+}
+
+/// The key with the whole title: a remix or a live version is another track.
+pub fn full_key(artist: &str, title: &str) -> String {
+    format!("{}|{}", norm(first_artist(artist)), norm(title))
 }
 
 impl Library {
@@ -137,6 +144,7 @@ impl Library {
             for t in &s.tracks {
                 if t.state == "done" && !t.path.is_empty() && Path::new(&t.path).is_file() {
                     lib.by_key.entry(key(&t.artist, &t.title)).or_insert_with(|| t.path.clone());
+                    lib.by_full.entry(full_key(&t.artist, &t.title)).or_insert_with(|| t.path.clone());
                     if !t.id.is_empty() {
                         lib.by_id.entry(t.id.clone()).or_insert_with(|| t.path.clone());
                     }
@@ -154,6 +162,7 @@ impl Library {
                 use id3::TagLike;
                 if let (Some(a), Some(t)) = (tag.artist(), tag.title()) {
                     lib.by_key.entry(key(a, t)).or_insert_with(|| ps.clone());
+                    lib.by_full.entry(full_key(a, t)).or_insert_with(|| ps.clone());
                     continue;
                 }
             }
@@ -161,6 +170,7 @@ impl Library {
             let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             if let Some((a, t)) = stem.split_once(" - ") {
                 lib.by_key.entry(key(a, t)).or_insert_with(|| ps.clone());
+                lib.by_full.entry(full_key(a, t)).or_insert_with(|| ps.clone());
             }
         }
         lib
@@ -175,11 +185,35 @@ impl Library {
         }
         self.by_key.get(&key(artist, title)).map(String::as_str)
     }
+
+    /// The file of a track, for Explore: the same Spotify id, or the same artist and the
+    /// same whole title (so a remix does not count as the original).
+    pub fn find_exact(&self, id: &str, artist: &str, title: &str) -> Option<&str> {
+        if let Some(p) = self.by_id.get(id).filter(|_| !id.is_empty()) {
+            return Some(p);
+        }
+        self.by_full.get(&full_key(artist, title)).map(String::as_str)
+    }
+
+    /// A library with these files (scenes and tests): (Spotify id, path).
+    pub fn with_ids(ids: &[(&str, &str)]) -> Library {
+        Library { by_id: ids.iter().map(|(i, p)| (i.to_string(), p.to_string())).collect(), ..Default::default() }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explore_needs_the_whole_title() {
+        let h = History { sessions: vec![Session { tracks: vec![SavedTrack { artist: "Bicep".into(), title: "Opal".into(), id: "abc".into(), state: "done".into(), path: file!().into(), ..Default::default() }], ..Default::default() }] };
+        let lib = Library::scan(&h, "/nonexistent");
+        assert!(lib.find_exact("abc", "", "").is_some());
+        assert!(lib.find_exact("", "BICEP", "opal").is_some());
+        assert!(lib.find_exact("", "Bicep", "Opal - Four Tet Remix").is_none(), "a remix is another track");
+        assert!(lib.find("", "Bicep", "Opal - Four Tet Remix").is_some(), "the download check stays as it was");
+    }
 
     #[test]
     fn keys_ignore_features_and_case() {

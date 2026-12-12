@@ -486,6 +486,9 @@ fn scene_explore_artist(s: &mut State) {
 fn scene_explore_album(s: &mut State) {
     s.explore.highlight = "spotify:track:2cGxRwrMyEAp8dEbuZaVv6".into();
     explore_scene(s, "spotify:album:4m2880jivSbbyEGAKfITCa", "album");
+    // Three songs are already in the folder.
+    let have = ["0dEIca2nhcxDUV8C5QkPYb", "3ctALmweZBapfBdFiIVpji", "7Bxv0WL7UC6WwQpk9TzdMJ"].map(|id| (id, "/tmp/x.mp3"));
+    *s.have.lock().unwrap() = Some(history::Library::with_ids(&have));
 }
 
 fn scene_explore_playlist(s: &mut State) {

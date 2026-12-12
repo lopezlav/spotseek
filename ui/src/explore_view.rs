@@ -285,10 +285,22 @@ fn card(s: &State, shelf: &str, j: usize, it: &Item, w: f32) -> El {
         .child(text(it.title.to_uppercase()).font(mono(13.0, 700.0)).color(ink()).wrap().max_lines(2).w_full())
         .child(text(sub).font(mono(11.0, 500.0)).color(muted()).truncate().w_full());
     if it.kind == "track" {
-        let uri = it.uri.clone();
-        c = c.child(small_button(&format!("dl-{shelf}-{j}"), l.t("DOWNLOAD ↓", "DESCARGAR ↓")).on_press(move |s: &mut State| s.explore_download(&uri)));
+        if let Some(path) = s.have_track(&it.uri, &it.subtitle, &it.title) {
+            c = c.child(have_button(&format!("dl-{shelf}-{j}"), l.t("✓ DOWNLOADED", "✓ DESCARGADA"), path));
+        } else {
+            let uri = it.uri.clone();
+            c = c.child(small_button(&format!("dl-{shelf}-{j}"), l.t("DOWNLOAD ↓", "DESCARGAR ↓")).on_press(move |s: &mut State| s.explore_download(&uri)));
+        }
     }
     c
+}
+
+/// "Already downloaded": ink, with a check. A press shows the file in the folder.
+fn have_button(key: &str, label: &str, path: String) -> El {
+    row().key(key).h(24.0).px(8.0).center().fill(ink()).border(2.0, ink()).cursor(Cursor::Pointer).role("button").label(label)
+        .hover(red())
+        .on_press(move |_: &mut State| reveal(&path))
+        .child(text(label.to_string()).font(mono(11.0, 700.0)).color(paper()))
 }
 
 fn small_button(key: &str, label: &str) -> El {
@@ -391,6 +403,18 @@ fn header(s: &State, page: &Page, size: [f32; 2]) -> El {
     for st in &page.stats {
         facts = facts.child(text(stat_text(l, st).to_uppercase()).font(mono(12.0, 600.0)).color(muted()).wrap().w_full());
     }
+    let had = page.tracks.iter().filter(|t| s.have_track(&t.uri, &t.subtitle, &t.title).is_some()).count();
+    if had > 0 && page.kind != "artist" {
+        let msg = if had == page.tracks.len() {
+            l.t("✓ ALL ALREADY DOWNLOADED", "✓ YA DESCARGASTE TODAS").to_string()
+        } else {
+            match l {
+                Lang::En => format!("✓ {had} OF {} ALREADY DOWNLOADED · DOWNLOAD ALL ASKS ABOUT THEM", page.tracks.len()),
+                Lang::Es => format!("✓ YA TENÉS {had} DE {} · DESCARGAR TODO TE PREGUNTA POR ESAS", page.tracks.len()),
+            }
+        };
+        facts = facts.child(text(msg).font(mono(12.0, 700.0)).color(ink()).wrap().w_full());
+    }
     if !page.about.is_empty() {
         facts = facts.child(text(page.about.clone()).font(mono(12.0, 500.0)).color(ink()).wrap().max_lines(if v { 4 } else { 3 }).w_full());
     }
@@ -435,6 +459,7 @@ fn track_list(s: &State, screen: &str, page: &Page, size: [f32; 2]) -> El {
     let mut list = col().key(format!("tracks-{screen}")).w_full().px((pad - 8.0).max(0.0));
     for (i, t) in page.tracks.iter().enumerate() {
         let mark = !s.explore.highlight.is_empty() && s.explore.highlight == t.uri;
+        let have = s.have_track(&t.uri, &t.subtitle, &t.title);
         let lead = if is_album {
             row().size(36.0, 36.0).center().child(text(format!("{}", i + 1)).font(mono(13.0, 600.0)).color(muted()))
         } else {
@@ -475,10 +500,18 @@ fn track_list(s: &State, screen: &str, page: &Page, size: [f32; 2]) -> El {
             r = r.child(text(clock(t.secs as f64)).font(mono(12.0, 600.0)).color(muted()).w(44.0).align(Align::End));
         }
         let uri = t.uri.clone();
-        r = r.child(row().key(format!("trdl-{screen}-{i}")).size(30.0, 30.0).center().border(2.0, ink()).cursor(Cursor::Pointer).role("button").label(l.t("Download", "Descargar"))
-            .hover(red())
-            .on_press(move |s: &mut State| s.explore_download(&uri))
-            .child(text("↓").font(mono(15.0, 700.0)).color(ink())));
+        r = r.child(match have {
+            // Already downloaded: a check; a press shows the file in the folder.
+            Some(path) => row().key(format!("trdl-{screen}-{i}")).size(30.0, 30.0).center().fill(ink()).border(2.0, ink()).cursor(Cursor::Pointer).role("button")
+                .label(l.t("Already downloaded: show the file", "Ya descargada: mostrar el archivo"))
+                .hover(red())
+                .on_press(move |_: &mut State| reveal(&path))
+                .child(text("✓").font(mono(15.0, 700.0)).color(paper())),
+            None => row().key(format!("trdl-{screen}-{i}")).size(30.0, 30.0).center().border(2.0, ink()).cursor(Cursor::Pointer).role("button").label(l.t("Download", "Descargar"))
+                .hover(red())
+                .on_press(move |s: &mut State| s.explore_download(&uri))
+                .child(text("↓").font(mono(15.0, 700.0)).color(ink())),
+        });
         if !is_album {
             let (uri, album) = (t.uri.clone(), t.album.clone());
             r = r.cursor(Cursor::Pointer).on_press(move |s: &mut State| s.explore.open_item(&uri, &album));

@@ -305,6 +305,8 @@ pub struct State {
     pub media: Media,
     /// The Explore tab: Spotify's pages, with no account.
     pub explore: Explore,
+    /// What is already downloaded, for Explore's marks (read again each time Explore opens).
+    pub have: Arc<Mutex<Option<Library>>>,
 }
 
 impl State {
@@ -384,6 +386,7 @@ impl State {
             update: Up::None,
             media,
             explore,
+            have: Arc::default(),
         }
     }
 
@@ -440,9 +443,31 @@ impl State {
             self.show_history = false;
             self.open = None;
             self.explore.show();
+            self.scan_have();
         } else {
             self.explore.hide();
         }
+    }
+
+    /// Reads the history and the download folder on a thread, for Explore's marks.
+    pub fn scan_have(&self) {
+        if !self.persist {
+            return;
+        }
+        let (have, hist, dir, wake) = (self.have.clone(), self.history.clone(), self.settings.dir.clone(), self.handle.clone());
+        std::thread::spawn(move || {
+            let lib = Library::scan(&hist, &dir);
+            *have.lock().unwrap() = Some(lib);
+            if let Some(h) = wake {
+                h.update(|_, _| {});
+            }
+        });
+    }
+
+    /// The file of an Explore track that is already downloaded.
+    pub fn have_track(&self, uri: &str, artists: &str, title: &str) -> Option<String> {
+        let id = uri.strip_prefix("spotify:track:")?;
+        self.have.lock().unwrap().as_ref()?.find_exact(id, artists, title).map(str::to_string)
     }
 
     /// Starts a session for the pasted link.
