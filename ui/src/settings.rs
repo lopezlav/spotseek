@@ -21,6 +21,8 @@ pub struct Settings {
     pub hover_play: bool,
     /// The version the user said LATER to (it is not offered again; a newer one is).
     pub skip_update: String,
+    /// Explore's search also asks YouTube Music.
+    pub explore_youtube: bool,
 }
 
 pub fn home() -> PathBuf {
@@ -38,6 +40,7 @@ impl Default for Settings {
             manual: false,
             hover_play: false,
             skip_update: String::new(),
+            explore_youtube: false,
         }
     }
 }

@@ -18,6 +18,7 @@ use crate::slsk::{self, Client, ConnectError, Progress};
 use crate::spotify::{self, Track};
 use crate::store::{Store, folder_of};
 use crate::youtube::YtDlp;
+use crate::ytmusic;
 use std::collections::{HashMap, HashSet};
 
 pub struct Options {
@@ -172,8 +173,10 @@ async fn run_in(o: Options, emit: Emitter, mut controls: mpsc::UnboundedReceiver
         slsk::remember_searches(d.join("searches.json"));
     }
 
+    // A YouTube link is one track from that exact video: Soulseek is not used (and not signed in to).
+    let from_youtube = ytmusic::video_id(&o.input).is_some();
     // Sign in to Soulseek while Spotify answers.
-    let login = o.account.clone().map(|(u, p)| {
+    let login = o.account.clone().filter(|_| !from_youtube).map(|(u, p)| {
         let server = o.server.clone();
         tokio::spawn(async move { Client::connect(&server, &u, &p).await })
     });
@@ -210,9 +213,15 @@ async fn run_in(o: Options, emit: Emitter, mut controls: mpsc::UnboundedReceiver
         });
     }
 
-    emit.emit(Event::phase("spotify"));
-    emit.emit(Event::log("Reading Spotify metadata..."));
-    let coll = spotify::extract(&o.input).await.map_err(|e| anyhow!("spotify: {e}"))?;
+    let coll = if from_youtube {
+        emit.emit(Event::phase("youtube"));
+        emit.emit(Event::log("Reading YouTube Music..."));
+        ytmusic::collection(&o.input).await.map_err(|e| anyhow!("youtube: {e}"))?
+    } else {
+        emit.emit(Event::phase("spotify"));
+        emit.emit(Event::log("Reading Spotify metadata..."));
+        spotify::extract(&o.input).await.map_err(|e| anyhow!("spotify: {e}"))?
+    };
     let mut tracks = coll.tracks.clone();
     if o.limit > 0 && tracks.len() > o.limit {
         tracks.truncate(o.limit);
@@ -265,7 +274,9 @@ async fn run_in(o: Options, emit: Emitter, mut controls: mpsc::UnboundedReceiver
     match login {
         None => {
             session.never.store(true, Ordering::SeqCst);
-            note("no_account", "warn", "", "No Soulseek account: using YouTube Music".into());
+            if !from_youtube {
+                note("no_account", "warn", "", "No Soulseek account: using YouTube Music".into());
+            }
         }
         Some(h) => match h.await {
             Ok(Ok(c)) => {
@@ -457,14 +468,19 @@ async fn start_search(client: &Client, query: &str, window: Duration, stop: Canc
 
 /// One track from start to end.
 async fn track_job(ctx: Arc<Ctx>, i: usize, t: Track, mut picks: mpsc::UnboundedReceiver<Pick>) {
-    let end = match ctx.session.ready(&ctx.stop, Duration::from_secs(90)).await {
-        Some(c) => soulseek(&ctx, c, i, &t, &mut picks).await,
-        None => None,
+    // A track of a YouTube link is that video: no search, also when the fallback is off.
+    let end = if !t.yt.is_empty() {
+        None
+    } else {
+        match ctx.session.ready(&ctx.stop, Duration::from_secs(90)).await {
+            Some(c) => soulseek(&ctx, c, i, &t, &mut picks).await,
+            None => None,
+        }
     };
     let end = match end {
         Some(e) => e,
         None if ctx.stop.is_cancelled() => End::Stopped,
-        None if ctx.o.fallback => youtube(&ctx, i, &t).await,
+        None if ctx.o.fallback || !t.yt.is_empty() => youtube(&ctx, i, &t).await,
         None => End::Missing,
     };
     // Its file is settled: folders looked at later do not look for it.
@@ -935,21 +951,26 @@ async fn youtube(ctx: &Arc<Ctx>, i: usize, t: &Track) -> End {
         p = ctx.downloads.acquire() => p,
         _ = ctx.stop.cancelled() => return End::Stopped,
     };
-    ctx.emit.emit(Event { source: "youtube".into(), ..Event::track(i, "yt_search") });
-    let found = tokio::select! {
-        r = ctx.yt.search(&t.artist, &t.title, t.duration) => r,
-        _ = ctx.stop.cancelled() => return End::Stopped,
-    };
-    let best = match found {
-        Ok(c) if !c.is_empty() && c[0].score >= 6.0 => c[0].clone(),
-        Ok(c) => {
-            ctx.note("yt_no_match", "warn", Some(i), "", "", 0, 0, format!("{} - {}: no good YouTube match (best {:.0})", t.artist, t.title, c.first().map_or(0.0, |c| c.score)));
-            return End::Missing;
-        }
-        Err(e) => {
-            let code = if yt_blocked(&e.to_string()) { "yt_blocked" } else { "yt_failed" };
-            ctx.note(code, "bad", Some(i), "", "", 0, 0, format!("{} - {}: YouTube search failed: {e}", t.artist, t.title));
-            return End::Missing;
+    let best = if !t.yt.is_empty() {
+        // The user chose this video.
+        crate::youtube::Candidate { title: t.title.clone(), artist: t.artist.clone(), album: t.album.clone(), duration: t.duration, id: t.yt.clone(), url: format!("https://www.youtube.com/watch?v={}", t.yt), score: 0.0 }
+    } else {
+        ctx.emit.emit(Event { source: "youtube".into(), ..Event::track(i, "yt_search") });
+        let found = tokio::select! {
+            r = ctx.yt.search(&t.artist, &t.title, t.duration) => r,
+            _ = ctx.stop.cancelled() => return End::Stopped,
+        };
+        match found {
+            Ok(c) if !c.is_empty() && c[0].score >= 6.0 => c[0].clone(),
+            Ok(c) => {
+                ctx.note("yt_no_match", "warn", Some(i), "", "", 0, 0, format!("{} - {}: no good YouTube match (best {:.0})", t.artist, t.title, c.first().map_or(0.0, |c| c.score)));
+                return End::Missing;
+            }
+            Err(e) => {
+                let code = if yt_blocked(&e.to_string()) { "yt_blocked" } else { "yt_failed" };
+                ctx.note(code, "bad", Some(i), "", "", 0, 0, format!("{} - {}: YouTube search failed: {e}", t.artist, t.title));
+                return End::Missing;
+            }
         }
     };
     ctx.emit.emit(Event { source: "youtube".into(), peer: "YouTube Music".into(), url: best.url.clone(), ..Event::track(i, "yt_download") });

@@ -14,6 +14,8 @@
 //! {"id":3,"op":"search","q":"daft punk"}            → {"id":3,"page":{…}}
 //! {"id":4,"op":"open","uri":"spotify:artist:…"}     → {"id":4,"page":{…}}  (artist, album, playlist, page, genre)
 //! {"id":5,"op":"image","url":"https://i.scdn.co/…"} → {"id":5,"path":"DIR/img/….jpg"}
+//! {"id":6,"op":"yt_search","q":"daft punk"}         → {"id":6,"page":{…}}  (YouTube Music: one section of tracks)
+//! {"id":7,"op":"yt_check"}                          → {"id":7,"ok":true,"version":"…"} or {"id":7,"ok":false,"error":"…"}
 //! any failure                                       → {"id":N,"error":"…"}
 //! ```
 //! It stops when stdin closes.
@@ -80,6 +82,15 @@ pub struct Item {
     /// A colour for a genre card ("#dc148c").
     #[serde(skip_serializing_if = "String::is_empty")]
     pub color: String,
+    /// "youtube" for a result of YouTube Music (its uri is `youtube:video:ID`); else empty.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    /// YouTube: "video" (an upload), "clip" (the artist's own music video), or empty (a song).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    /// YouTube: who uploaded a video, when that is not the artist.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub by: String,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -465,6 +476,7 @@ pub struct Client {
     /// does not start a scan on every request.
     scanned: Mutex<u64>,
     images: tokio::sync::Semaphore,
+    yt: crate::ytmusic::YtMusic,
 }
 
 fn now_s() -> u64 {
@@ -478,7 +490,7 @@ impl Client {
         for (op, h) in SEED {
             hashes.ops.entry(op.to_string()).or_insert_with(|| h.to_string());
         }
-        Client { http, cache, lang: lang.to_string(), token: Mutex::new((String::new(), 0)), hashes: Mutex::new(hashes), scanned: Mutex::new(0), images: tokio::sync::Semaphore::new(6) }
+        Client { http, cache, lang: lang.to_string(), token: Mutex::new((String::new(), 0)), hashes: Mutex::new(hashes), scanned: Mutex::new(0), images: tokio::sync::Semaphore::new(6), yt: crate::ytmusic::YtMusic::new() }
     }
 
     async fn get_text(&self, url: &str) -> Result<String> {
@@ -656,6 +668,12 @@ impl Client {
         }
     }
 
+    /// YouTube Music's songs and videos for `q`, as one section of tracks.
+    pub async fn yt_search(&self, q: &str) -> Result<Page> {
+        let items = self.yt.search(q).await?.iter().map(yt_item).collect();
+        Ok(Page { kind: "youtube".into(), title: q.to_string(), sections: vec![Section { key: "youtube".into(), title: "YouTube Music".into(), items }], ..Default::default() })
+    }
+
     /// A local copy of an image (kept in the cache folder).
     pub async fn image(&self, url: &str) -> Result<PathBuf> {
         use sha2::{Digest, Sha256};
@@ -671,6 +689,35 @@ impl Client {
         crate::spotify::download_file(url, &path).await?;
         Ok(path)
     }
+}
+
+/// A song or a video of YouTube Music as a track of Explore.
+pub fn yt_item(s: &crate::ytmusic::Song) -> Item {
+    Item {
+        kind: "track".into(),
+        uri: format!("youtube:video:{}", s.id),
+        title: s.title.clone(),
+        subtitle: s.artist.clone(),
+        image: s.image.clone(),
+        secs: s.secs,
+        plays: s.plays,
+        source: "youtube".into(),
+        note: if !s.video { "" } else if s.official { "clip" } else { "video" }.into(),
+        by: s.by.clone(),
+        ..Default::default()
+    }
+}
+
+/// YouTube downloads need yt-dlp. Its version, or why it cannot run.
+async fn yt_check() -> Result<String> {
+    let mut c = crate::convert::command("yt-dlp");
+    c.arg("--version").stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+    let out = tokio::time::timeout(std::time::Duration::from_secs(15), c.output()).await.map_err(|_| anyhow!("yt-dlp does not answer"))?.map_err(|_| anyhow!("yt-dlp is not installed"))?;
+    let version = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !out.status.success() || version.is_empty() {
+        return Err(anyhow!("yt-dlp does not work"));
+    }
+    Ok(version)
 }
 
 /// The query hashes in the web player's scripts: the main scripts of the page, then the parts
@@ -761,6 +808,13 @@ async fn answer(c: &Client, r: &Request) -> Value {
         "browse" => c.browse().await,
         "search" => c.search(r.q.trim()).await,
         "open" => c.open(&r.uri).await,
+        "yt_search" => c.yt_search(r.q.trim()).await,
+        "yt_check" => {
+            return match yt_check().await {
+                Ok(v) => json!({"id": r.id, "ok": true, "version": v}),
+                Err(e) => json!({"id": r.id, "ok": false, "error": e.to_string()}),
+            };
+        }
         "image" => {
             return match c.image(&r.url).await {
                 Ok(p) => json!({"id": r.id, "path": p.to_string_lossy()}),

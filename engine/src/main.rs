@@ -23,6 +23,7 @@ mod spotify;
 mod store;
 mod update;
 mod youtube;
+mod ytmusic;
 
 use std::io::BufRead;
 use std::path::PathBuf;
@@ -31,6 +32,8 @@ use events::{Emitter, Event};
 use pipeline::{Control, Options};
 
 const HELP: &str = "spotseek-backend --cli <spotify-url> -o <dir> [options]
+
+  The link can also be a YouTube or YouTube Music video: that video is downloaded.
 
   --bitrate N        mp3 kbps: 320, 256, 192 or 128 (default 320)
   --events           JSON events on stdout, one per line; stop when stdin closes
@@ -246,6 +249,9 @@ fn main() {
         let flag = |name: &str| raw.iter().position(|a| a == name).and_then(|i| raw.get(i + 1)).cloned();
         let cache = flag("--cache").map(PathBuf::from).or_else(|| default_state_dir().map(|d| d.join("explore"))).unwrap_or_else(|| PathBuf::from("explore"));
         let lang = flag("--lang").unwrap_or_else(|| "en".into());
+        // The YouTube check runs yt-dlp the way a download does.
+        ensure_path();
+        clear_quarantine();
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio");
         std::process::exit(rt.block_on(explore::serve(cache, lang)));
     }

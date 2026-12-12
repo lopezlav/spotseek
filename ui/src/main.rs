@@ -460,6 +460,7 @@ fn explore_page(name: &str) -> explore::Page {
         "home" => include_str!("../testdata/explore/home.json"),
         "browse" => include_str!("../testdata/explore/browse.json"),
         "search" => include_str!("../testdata/explore/search.json"),
+        "youtube" => include_str!("../testdata/explore/youtube.json"),
         "artist" => include_str!("../testdata/explore/artist.json"),
         "album" => include_str!("../testdata/explore/album.json"),
         _ => include_str!("../testdata/explore/playlist.json"),
@@ -484,6 +485,27 @@ fn scene_explore(s: &mut State) {
 fn scene_explore_search(s: &mut State) {
     s.explore.query = rune::TextEdit::new("bicep");
     explore_scene(s, "search:bicep", "search");
+}
+
+/// The search with the YouTube Music check on: what only YouTube has, after Spotify's songs.
+fn scene_explore_youtube(s: &mut State) {
+    scene_explore_search(s);
+    s.explore.yt_on = true;
+    s.explore.yt_tool = Some(Ok(()));
+    s.explore.pages.insert(explore::yt_key("bicep"), explore::Load::Ready(explore_page("youtube")));
+}
+
+/// The ONLY YOUTUBE filter.
+fn scene_explore_youtube_only(s: &mut State) {
+    scene_explore_youtube(s);
+    s.explore.filter = explore::YOUTUBE;
+}
+
+/// yt-dlp is not installed: the check is off and says why.
+fn scene_explore_youtube_off(s: &mut State) {
+    scene_explore_search(s);
+    s.explore.yt_on = true;
+    s.explore.yt_tool = Some(Err("yt-dlp is not installed".into()));
 }
 
 fn scene_explore_artist(s: &mut State) {
@@ -552,6 +574,9 @@ fn main() {
             ("long-names", scene_long_names),
             ("explore", scene_explore),
             ("explore-search", scene_explore_search),
+            ("explore-youtube", scene_explore_youtube),
+            ("explore-youtube-only", scene_explore_youtube_only),
+            ("explore-youtube-off", scene_explore_youtube_off),
             ("explore-artist", scene_explore_artist),
             ("explore-album", scene_explore_album),
             ("explore-playlist", scene_explore_playlist),
@@ -574,12 +599,18 @@ fn main() {
         let mut s = State::new(Some(handle));
         s.ask_login_at_launch();
         s.check_update();
-        // SPOTSEEK_EXPLORE=1 opens Explore; a Spotify uri or "search:words" opens that screen.
+        // SPOTSEEK_EXPLORE=1 opens Explore; a Spotify uri, "search:words" or "youtube:words" opens that screen.
         if let Ok(k) = std::env::var("SPOTSEEK_EXPLORE") {
             s.login_open = false;
             s.set_tab(true);
             if let Some(q) = k.strip_prefix("search:") {
                 s.explore.query = rune::TextEdit::new(q);
+                s.explore.search();
+            } else if let Some(q) = k.strip_prefix("youtube:") {
+                // The search with the YouTube Music check on, at the ONLY YOUTUBE filter.
+                s.explore.query = rune::TextEdit::new(q);
+                s.explore.yt_on = true;
+                s.explore.filter = explore::YOUTUBE;
                 s.explore.search();
             } else if k.starts_with("spotify:") {
                 s.explore.open_item(&k, "");

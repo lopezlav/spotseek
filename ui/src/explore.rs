@@ -30,6 +30,18 @@ pub struct Item {
     pub album: String,
     pub artist: String,
     pub color: String,
+    /// "youtube" for a result of YouTube Music (its uri is `youtube:video:ID`).
+    pub source: String,
+    /// YouTube: "video" (an upload), "clip" (the artist's own music video), or empty (a song).
+    pub note: String,
+    /// YouTube: who uploaded a video, when that is not the artist.
+    pub by: String,
+}
+
+impl Item {
+    pub fn youtube(&self) -> bool {
+        self.source == "youtube"
+    }
 }
 
 #[derive(Deserialize, Default, Clone, Debug, PartialEq)]
@@ -78,10 +90,14 @@ pub enum Load {
 enum Want {
     Page(String),
     Image(String),
+    /// Does yt-dlp run (YouTube downloads need it).
+    YtCheck,
 }
 
-/// The search filters, in order: all, songs, artists, albums, playlists, profiles.
-pub const FILTERS: [&str; 6] = ["all", "tracks", "artists", "albums", "playlists", "users"];
+/// The search filters, in order: all, songs, artists, albums, playlists, profiles, only YouTube Music.
+pub const FILTERS: [&str; 7] = ["all", "tracks", "artists", "albums", "playlists", "users", "youtube"];
+/// The index of the YouTube filter in [`FILTERS`].
+pub const YOUTUBE: usize = 6;
 
 /// The screen key of the start screen: Spotify's home page, then the genres.
 pub const HOME: &str = "home";
@@ -91,11 +107,89 @@ pub fn search_key(q: &str) -> String {
     format!("search:{}", q.trim())
 }
 
-/// `spotify:album:ID` → `https://open.spotify.com/album/ID`.
+/// The key of the YouTube Music results of a search, in the pages.
+pub fn yt_key(q: &str) -> String {
+    format!("yt:{}", q.trim())
+}
+
+/// `spotify:album:ID` → `https://open.spotify.com/album/ID`; `youtube:video:ID` → its YouTube Music page.
 pub fn web_link(uri: &str) -> Option<String> {
     let mut p = uri.split(':');
     let (s, kind, id) = (p.next()?, p.next()?, p.next()?);
-    (s == "spotify" && !id.is_empty()).then(|| format!("https://open.spotify.com/{kind}/{id}"))
+    match s {
+        "spotify" if !id.is_empty() => Some(format!("https://open.spotify.com/{kind}/{id}")),
+        "youtube" if kind == "video" => youtube_id(uri).map(|id| format!("https://music.youtube.com/watch?v={id}")),
+        _ => None,
+    }
+}
+
+/// The video id of a YouTube or YouTube Music link, or of `youtube:video:ID` (the same rule as
+/// the backend's, which downloads that video).
+pub fn youtube_id(input: &str) -> Option<String> {
+    let s = input.trim();
+    let ok = |id: &str| (id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')).then(|| id.to_string());
+    let take = |rest: &str| ok(&rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect::<String>());
+    if let Some(id) = s.strip_prefix("youtube:video:") {
+        return ok(id);
+    }
+    if s.contains(char::is_whitespace) {
+        return None;
+    }
+    let rest = s.strip_prefix("https://").or(s.strip_prefix("http://")).unwrap_or(s);
+    let (host, path) = rest.split_once('/')?;
+    let host = host.trim_start_matches("www.").trim_start_matches("m.").trim_start_matches("music.");
+    match host {
+        "youtu.be" => take(path),
+        "youtube.com" => {
+            if let Some(p) = path.strip_prefix("shorts/").or(path.strip_prefix("live/")).or(path.strip_prefix("embed/")) {
+                return take(p);
+            }
+            let query = path.strip_prefix("watch?")?;
+            query.split('&').find_map(|kv| kv.strip_prefix("v=")).and_then(take)
+        }
+        _ => None,
+    }
+}
+
+/// The title without "(feat. X)" or "(with X)": Spotify names those people as artists, YouTube
+/// Music in the title.
+fn without_feat(title: &str) -> String {
+    let mut out = String::new();
+    let mut rest = title;
+    while let Some(i) = rest.find(['(', '[']) {
+        let close = if rest[i..].starts_with('(') { ')' } else { ']' };
+        let Some(j) = rest[i..].find(close) else { break };
+        let inner = rest[i + 1..i + j].trim_start().to_lowercase();
+        if ["feat", "ft.", "ft ", "with "].iter().any(|p| inner.starts_with(p)) {
+            out.push_str(rest[..i].trim_end());
+        } else {
+            out.push_str(&rest[..i + j + 1]);
+        }
+        rest = &rest[i + j + 1..];
+    }
+    out.push_str(rest);
+    out.trim().to_string()
+}
+
+/// Two results with the same key are the same song: the first artist and the whole title
+/// ("Opal (Four Tet Remix)" is not "Opal").
+fn same_key(artist: &str, title: &str) -> String {
+    crate::history::full_key(artist, &without_feat(title))
+}
+
+/// The YouTube Music results that the Spotify results do not have already: another song, or
+/// the same names with another length (an extended version, an edit). The artist's own music
+/// video of a Spotify song is that song, whatever its length.
+pub fn only_on_youtube(spotify: &[&Item], youtube: &[Item]) -> Vec<Item> {
+    let have: Vec<(String, u32)> = spotify.iter().filter(|t| t.kind == "track").map(|t| (same_key(&t.subtitle, &t.title), t.secs)).collect();
+    youtube
+        .iter()
+        .filter(|y| {
+            let key = same_key(&y.subtitle, &y.title);
+            !have.iter().any(|(k, secs)| *k == key && (y.note == "clip" || y.secs == 0 || *secs == 0 || y.secs.abs_diff(*secs) <= 7))
+        })
+        .cloned()
+        .collect()
 }
 
 /// `https://open.spotify.com/intl-es/album/ID?si=…` → `spotify:album:ID` (what Explore can open).
@@ -134,6 +228,11 @@ pub struct Explore {
     /// is at. Empty: no player.
     pub queue: std::sync::Arc<Vec<Song>>,
     pub at: usize,
+    /// The user's check: a search also asks YouTube Music (the setting).
+    pub yt_on: bool,
+    /// YouTube downloads need yt-dlp: None until the backend said if it runs, then Ok or why not.
+    pub yt_tool: Option<Result<(), String>>,
+    yt_asked: bool,
     /// The song played a moment ago, and how far: to see that it ended (and go to the next).
     heard: (bool, f64),
     handle: Option<AppHandle<State>>,
@@ -157,6 +256,9 @@ impl Explore {
             highlight: String::new(),
             queue: Default::default(),
             at: 0,
+            yt_on: false,
+            yt_tool: None,
+            yt_asked: false,
             heard: (false, 0.0),
             handle,
             lang: if es { "es" } else { "en" },
@@ -224,9 +326,48 @@ impl Explore {
         self.pages.get(key)
     }
 
+    /// YouTube can be used: yt-dlp runs, or the backend did not say yet.
+    pub fn yt_usable(&self) -> bool {
+        !matches!(self.yt_tool, Some(Err(_)))
+    }
+
+    /// The YouTube Music results of a search screen, when the check is on and YouTube can be used.
+    pub fn youtube(&self, search: &str) -> Option<&Load> {
+        let q = search.strip_prefix("search:")?;
+        if !self.yt_on || !self.yt_usable() {
+            return None;
+        }
+        self.pages.get(&yt_key(q))
+    }
+
+    /// The check: on asks YouTube Music for the shown search; off leaves the YouTube filter.
+    pub fn set_youtube(&mut self, on: bool) {
+        self.yt_on = on;
+        if !on && self.filter == YOUTUBE {
+            self.filter = 0;
+        }
+        let cur = self.current().to_string();
+        self.load(&cur);
+    }
+
+    /// Asks YouTube Music for `q`, when the check is on and it is not there or on its way.
+    fn load_youtube(&mut self, q: &str) {
+        let key = yt_key(q);
+        if !self.yt_on || !self.yt_usable() || matches!(self.pages.get(&key), Some(Load::Ready(_)) | Some(Load::Loading)) {
+            return;
+        }
+        self.pages.insert(key.clone(), Load::Loading);
+        if !self.send(serde_json::json!({"op": "yt_search", "q": q}), Want::Page(key.clone())) {
+            self.pages.insert(key, Load::Failed("no backend".into()));
+        }
+    }
+
     /// Opens the tab, and asks for the start screen the first time.
     pub fn show(&mut self) {
         self.open = true;
+        if !self.yt_asked {
+            self.yt_asked = self.send(serde_json::json!({"op": "yt_check"}), Want::YtCheck);
+        }
         self.load(HOME);
         self.load(BROWSE);
         let cur = self.current().to_string();
@@ -282,8 +423,11 @@ impl Explore {
         if self.current().starts_with("search:") {
             self.stack.pop();
         }
-        self.filter = 0;
+        if self.filter != YOUTUBE {
+            self.filter = 0;
+        }
         self.pages.remove(&key);
+        self.pages.remove(&yt_key(&q));
         self.go(&key);
     }
 
@@ -302,6 +446,9 @@ impl Explore {
 
     /// Asks the backend for a screen, unless it is there or on its way. A failed screen is asked again.
     pub fn load(&mut self, key: &str) {
+        if let Some(q) = key.strip_prefix("search:") {
+            self.load_youtube(q);
+        }
         if matches!(self.pages.get(key), Some(Load::Ready(_)) | Some(Load::Loading)) {
             return;
         }
@@ -376,6 +523,7 @@ impl Explore {
             page: Option<Page>,
             path: Option<String>,
             error: Option<String>,
+            ok: Option<bool>,
         }
         let Ok(a) = serde_json::from_str::<Answer>(line) else { return };
         let Some(want) = self.waiting.lock().unwrap().remove(&a.id) else { return };
@@ -389,6 +537,12 @@ impl Explore {
             }
             Want::Image(url) => {
                 self.images.lock().unwrap().insert(url, a.path.unwrap_or_else(|| "-".into()));
+            }
+            Want::YtCheck => {
+                self.yt_tool = Some(if a.ok == Some(true) { Ok(()) } else { Err(a.error.unwrap_or_default()) });
+                if !self.yt_usable() && self.filter == YOUTUBE {
+                    self.filter = 0;
+                }
             }
         }
     }
@@ -405,6 +559,8 @@ impl Explore {
                 Want::Image(url) => {
                     self.images.lock().unwrap().remove(&url);
                 }
+                // Asked again the next time the tab opens.
+                Want::YtCheck => self.yt_asked = false,
             }
         }
     }
@@ -449,6 +605,59 @@ mod tests {
         assert_eq!(web_link("nothing"), None);
         assert_eq!(uri_of_link("https://open.spotify.com/intl-es/artist/4tZwfgrHOc3mvqYlEYSvVi?si=x").as_deref(), Some("spotify:artist:4tZwfgrHOc3mvqYlEYSvVi"));
         assert_eq!(uri_of_link("daft punk"), None);
+        assert_eq!(web_link("youtube:video:lXc8EHmFXOM").as_deref(), Some("https://music.youtube.com/watch?v=lXc8EHmFXOM"));
+        assert_eq!(youtube_id("https://music.youtube.com/watch?v=lXc8EHmFXOM&si=abc").as_deref(), Some("lXc8EHmFXOM"));
+        assert_eq!(youtube_id("https://www.youtube.com/watch?list=PL1&v=-h6PCkfTBcc").as_deref(), Some("-h6PCkfTBcc"));
+        assert_eq!(youtube_id("youtu.be/lXc8EHmFXOM?t=3").as_deref(), Some("lXc8EHmFXOM"));
+        assert_eq!(youtube_id("https://www.youtube.com/playlist?list=PL1"), None);
+        assert_eq!(youtube_id("bicep glue youtube.com/watch?v=lXc8EHmFXOM"), None);
+        assert_eq!(youtube_id("https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC"), None);
+    }
+
+    #[test]
+    fn youtube_results_that_spotify_has_are_hidden() {
+        let sp = |title: &str, artists: &str, secs| Item { kind: "track".into(), title: title.into(), subtitle: artists.into(), secs, ..Default::default() };
+        let yt = |title: &str, artist: &str, secs, note: &str| Item { kind: "track".into(), title: title.into(), subtitle: artist.into(), secs, note: note.into(), source: "youtube".into(), ..Default::default() };
+        let spotify = [sp("Glue", "BICEP", 269), sp("Opal", "BICEP", 272), sp("X", "BICEP, Clara La San", 334), sp("Glue - Mixed", "BICEP", 241), Item { kind: "artist".into(), title: "Glue".into(), ..Default::default() }];
+        let spotify: Vec<&Item> = spotify.iter().collect();
+        let youtube = [
+            yt("Glue", "Bicep", 270, ""),                    // the same song
+            yt("GLUE", "BICEP", 285, "clip"),                // its music video, with an intro
+            yt("Glue", "Bicep", 480, "video"),               // an extended upload: another length
+            yt("Opal (Four Tet Remix)", "Bicep", 495, ""),   // a remix is another song
+            yt("X (feat. Clara La San)", "Bicep", 334, ""),  // the same song, named as YouTube does
+            yt("Glue (Mixed)", "BICEP", 240, ""),            // the same version, other punctuation
+            yt("Glue", "Bakemono", 189, ""),                 // another artist
+        ];
+        let left = only_on_youtube(&spotify, &youtube);
+        let left: Vec<(&str, &str, u32)> = left.iter().map(|i| (i.title.as_str(), i.subtitle.as_str(), i.secs)).collect();
+        assert_eq!(left, vec![("Glue", "Bicep", 480), ("Opal (Four Tet Remix)", "Bicep", 495), ("Glue", "Bakemono", 189)]);
+        assert_eq!(without_feat("X (feat. Clara La San) [Edit]"), "X [Edit]");
+        assert_eq!(without_feat("Opal (Four Tet Remix)"), "Opal (Four Tet Remix)");
+    }
+
+    #[test]
+    fn the_youtube_check() {
+        let mut e = Explore::new(None, false);
+        e.go("search:bicep");
+        assert!(e.youtube("search:bicep").is_none(), "the check is off");
+        e.set_youtube(true);
+        assert!(matches!(e.youtube("search:bicep"), Some(Load::Failed(_))), "asked (no backend in a test)");
+        e.waiting.lock().unwrap().insert(3, Want::Page(yt_key("bicep")));
+        e.got(r#"{"id":3,"page":{"kind":"youtube","sections":[{"key":"youtube","items":[{"kind":"track","uri":"youtube:video:lXc8EHmFXOM","title":"Glue","source":"youtube"}]}]}}"#);
+        let Some(Load::Ready(p)) = e.youtube("search:bicep") else { panic!() };
+        assert!(p.sections[0].items[0].youtube());
+        // yt-dlp is not there: YouTube is off, whatever the check says, and the filter goes back.
+        e.filter = YOUTUBE;
+        e.waiting.lock().unwrap().insert(4, Want::YtCheck);
+        e.got(r#"{"id":4,"ok":false,"error":"yt-dlp is not installed"}"#);
+        assert!(!e.yt_usable() && e.youtube("search:bicep").is_none() && e.filter == 0);
+        e.waiting.lock().unwrap().insert(5, Want::YtCheck);
+        e.got(r#"{"id":5,"ok":true,"version":"2026.08.19"}"#);
+        assert!(e.yt_usable() && e.youtube("search:bicep").is_some());
+        e.filter = YOUTUBE;
+        e.set_youtube(false);
+        assert!(e.youtube("search:bicep").is_none() && e.filter == 0);
     }
 
     #[test]

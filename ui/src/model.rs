@@ -316,7 +316,8 @@ impl State {
         let demo = std::env::var_os("SPOTSEEK_DEMO").is_some_and(|v| v != "0");
         let persist = handle.is_some() && !demo;
         let wake = handle.clone();
-        let explore = Explore::new(handle.clone(), Lang::from_setting(&settings.lang).es());
+        let mut explore = Explore::new(handle.clone(), Lang::from_setting(&settings.lang).es());
+        explore.yt_on = settings.explore_youtube;
         // Tests and headless scenes (no handle) never open a sound output.
         let media = if handle.is_some() {
             Media::new(move || {
@@ -423,7 +424,17 @@ impl State {
 
     /// The pasted text as a Spotify link, or None.
     pub fn link_url(&self) -> Option<String> {
-        spotify_link(&self.link.text)
+        // A YouTube link (Explore's YouTube results) downloads that video.
+        spotify_link(&self.link.text).or_else(|| crate::explore::youtube_id(&self.link.text).map(|id| format!("https://music.youtube.com/watch?v={id}")))
+    }
+
+    /// Explore's check: a search also asks YouTube Music.
+    pub fn set_explore_youtube(&mut self, on: bool) {
+        self.settings.explore_youtube = on;
+        if self.persist {
+            self.settings.save();
+        }
+        self.explore.set_youtube(on);
     }
 
     /// Explore's DOWNLOAD: the item's link goes to the paste screen and starts.
@@ -501,7 +512,7 @@ impl State {
 
     /// The file of an Explore track that is already downloaded.
     pub fn have_track(&self, uri: &str, artists: &str, title: &str) -> Option<String> {
-        let id = uri.strip_prefix("spotify:track:")?;
+        let id = uri.strip_prefix("spotify:track:").or_else(|| uri.strip_prefix("youtube:video:"))?;
         self.have.lock().unwrap().as_ref()?.find_exact(id, artists, title).map(str::to_string)
     }
 
@@ -1839,6 +1850,34 @@ mod tests {
         assert!(!s.tracks[0].previewable());
         s.apply(ev(r#"{"ev":"track","i":0,"state":"yt_download","source":"youtube"}"#));
         assert!(s.detail_of("c0").unwrap().path.is_empty());
+    }
+
+    /// A real run of the engine for a YouTube link (Explore's DOWNLOAD of a YouTube result).
+    #[test]
+    fn a_youtube_link_downloads_that_video() {
+        let ev = |line: &str| backend::parse(line).unwrap();
+        let mut s = State::new(None);
+        s.link = TextEdit::new("youtube:video:sle77spjLaU");
+        assert_eq!(s.link_url().as_deref(), Some("https://music.youtube.com/watch?v=sle77spjLaU"));
+        s.link = TextEdit::new("https://www.youtube.com/watch?v=sle77spjLaU&list=PL1");
+        assert_eq!(s.link_url().as_deref(), Some("https://music.youtube.com/watch?v=sle77spjLaU"));
+        s.link = TextEdit::new("https://www.youtube.com/playlist?list=PL1");
+        assert_eq!(s.link_url(), None);
+        s.phase = Phase::Running;
+        for line in [
+            r#"{"ev":"phase","phase":"youtube"}"#,
+            r#"{"ev":"collection","name":"Na Na Naa","kind":"track","artist":"Tracksonix","tracks":[{"artist":"Tracksonix","title":"Na Na Naa","duration":24,"album":"Production Music Library, Vol. 2","id":"sle77spjLaU"}]}"#,
+            r#"{"ev":"phase","phase":"youtube"}"#,
+            r#"{"ev":"track","i":0,"state":"yt_download","peer":"YouTube Music","source":"youtube","url":"https://www.youtube.com/watch?v=sle77spjLaU"}"#,
+            r#"{"ev":"track","i":0,"state":"done","peer":"YouTube Music","source":"youtube","total":383675,"url":"https://www.youtube.com/watch?v=sle77spjLaU"}"#,
+            r#"{"ev":"file","i":0,"bitrate":128,"path":"/music/Tracksonix - Na Na Naa.mp3"}"#,
+        ] {
+            s.apply(ev(line));
+        }
+        let t = &s.tracks[0];
+        assert!(t.youtube && t.state == TState::Done && t.path.ends_with("Na Na Naa.mp3"));
+        // The history keeps the video id, so Explore marks the result as downloaded.
+        assert_eq!(s.detail_of("c0").unwrap().url, "https://www.youtube.com/watch?v=sle77spjLaU");
     }
 
     /// A real run of the Rust engine (3 tracks): two files stayed queued and the next ones came,

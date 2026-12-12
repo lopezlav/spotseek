@@ -50,6 +50,18 @@
   (they may need a Spotify sign-in or the app's own Spotify keys). `SPOTSEEK_EXPLORE=1` opens the
   tab at launch; `SPOTSEEK_EXPLORE=spotify:artist:…` (or `search:words`) opens that screen. Scenes: `explore`, `explore-search`, `explore-artist`, `explore-album`,
   `explore-playlist` (pages from `ui/testdata/explore/`, no network).
+- Explore's search can also ask YouTube Music (the "+ YOUTUBE MUSIC" check, off by default): no
+  account and no API key, it uses the requests of YouTube Music's web player
+  (`engine/src/ytmusic.rs`). Results are songs and videos (uploads: bootlegs, edits, sets). The
+  window hides the ones that the Spotify results already have (the first artist, the whole title
+  and the length; `only_on_youtube` in `ui/src/explore.rs`); the ONLY YOUTUBE filter shows all.
+  A YouTube result (`youtube:video:ID`), or a pasted YouTube link, is downloaded from that exact
+  video with yt-dlp: no Soulseek search, and no Soulseek sign-in. Without yt-dlp the check is
+  off and says so; the rest of the app works. `SPOTSEEK_EXPLORE=youtube:words` opens that search
+  at the ONLY YOUTUBE filter. Scenes: `explore-youtube`, `explore-youtube-only`,
+  `explore-youtube-off`. The fixtures have invented uploader names: keep it so (the repo is public).
+- A downloaded song drags out of the window as its file (`drags` in `ui/src/view.rs`), into a DJ
+  program or Finder. macOS only: Rune starts no system drag on Windows and Linux yet.
 - Try a branch as an installed app: `scripts/install-dev.sh` builds the checkout as
   `~/Applications/Spotseek Dev.app` (blue icon with DEV, own data folder
   `~/Library/Application Support/Spotseek Dev`, no update check) and opens it. It does not touch

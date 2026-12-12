@@ -5,7 +5,7 @@
 use super::*;
 use std::sync::Arc;
 
-use crate::explore::{BROWSE, FILTERS, HOME, Item, Load, Page, Section, Song};
+use crate::explore::{BROWSE, FILTERS, HOME, Item, Load, Page, Section, Song, YOUTUBE, only_on_youtube, yt_key};
 
 /// PASTE | EXPLORE, at the top of the paste screen and of Explore.
 pub(super) fn tabs(s: &State) -> El {
@@ -74,12 +74,15 @@ pub(super) fn explore(s: &State, size: [f32; 2]) -> El {
 
 fn filters(s: &State, size: [f32; 2]) -> El {
     let l = s.lang;
-    let names = [l.t("ALL", "TODO"), l.t("SONGS", "CANCIONES"), l.t("ARTISTS", "ARTISTAS"), l.t("ALBUMS", "ÁLBUMES"), l.t("PLAYLISTS", "PLAYLISTS"), l.t("PROFILES", "PERFILES")];
-    // Only the kinds this search found.
-    let have: Vec<String> = match s.explore.page(s.explore.current()) {
+    let names = [l.t("ALL", "TODO"), l.t("SONGS", "CANCIONES"), l.t("ARTISTS", "ARTISTAS"), l.t("ALBUMS", "ÁLBUMES"), l.t("PLAYLISTS", "PLAYLISTS"), l.t("PROFILES", "PERFILES"), l.t("ONLY YOUTUBE", "SOLO YOUTUBE")];
+    // Only the kinds this search found, and YouTube Music when its check is on.
+    let mut have: Vec<String> = match s.explore.page(s.explore.current()) {
         Some(Load::Ready(p)) => p.sections.iter().map(|x| x.key.clone()).collect(),
         _ => vec![],
     };
+    if s.explore.yt_on && s.explore.yt_usable() {
+        have.push(FILTERS[YOUTUBE].into());
+    }
     let mut r = row().key("ex-filters").w_full().gaps(8.0, 8.0).flex_wrap();
     for (i, name) in names.iter().enumerate() {
         if i > 0 && !have.iter().any(|k| k == FILTERS[i]) {
@@ -92,7 +95,76 @@ fn filters(s: &State, size: [f32; 2]) -> El {
             .on_press(move |s: &mut State| s.explore.filter = i)
             .child(text(name.to_string()).font(mono(12.0, 700.0)).color(if sel { paper() } else { ink() })));
     }
-    r
+    r.child(youtube_check(s, size))
+}
+
+/// The check that adds YouTube Music to a search. Without yt-dlp (YouTube downloads need it)
+/// it is off and says why; the rest of Explore works the same.
+fn youtube_check(s: &State, size: [f32; 2]) -> El {
+    let l = s.lang;
+    let h = if tight(size) { 24.0 } else { 26.0 };
+    if !s.explore.yt_usable() {
+        let label = l.t("YOUTUBE MUSIC: INSTALL YT-DLP", "YOUTUBE MUSIC: INSTALÁ YT-DLP");
+        return row().key("ex-yt-check").h(h).gap(8.0).center_y().role("checkbox").label(label)
+            .child(el().size(14.0, 14.0).border(2.0, muted()))
+            .child(text(label).font(mono(12.0, 700.0)).color(muted()));
+    }
+    let on = s.explore.yt_on;
+    let label = l.t("+ YOUTUBE MUSIC", "+ YOUTUBE MUSIC");
+    row().key("ex-yt-check").h(h).gap(8.0).center_y().cursor(Cursor::Pointer).role("checkbox").label(l.t("Also search YouTube Music", "Buscar también en YouTube Music"))
+        .on_press(move |s: &mut State| s.set_explore_youtube(!on))
+        .child(row().size(14.0, 14.0).center().border(2.0, ink()).fill(if on { ink() } else { Color::TRANSPARENT })
+            .child(text(if on { "✓" } else { "" }).font(mono(10.0, 700.0)).color(paper())))
+        .child(text(label).font(mono(12.0, 700.0)).color(ink()))
+}
+
+/// The YouTube Music results of a search, as a list of songs. `only`: all of them (the ONLY
+/// YOUTUBE filter). Else the ones that the Spotify results do not have, the first five unless
+/// `all`. None when the check is off, or there is nothing more than Spotify has.
+fn youtube_section(s: &State, key: &str, spotify: Option<&Page>, size: [f32; 2], only: bool, all: bool, i: usize) -> Option<El> {
+    let l = s.lang;
+    let pad = ex_pad(size);
+    let load = s.explore.youtube(key)?;
+    let id = format!("{key}#youtube");
+    let name = if only { "YouTube Music" } else { l.t("Only on YouTube Music", "Solo en YouTube Music") };
+    let sec = |title: El, body: El| {
+        col().key(format!("sec-{id}")).w_full().gap(10.0)
+            .transition(Transition::offset(0.0, 18.0).combined(Transition::opacity()))
+            .enter_delay((i as f32 * 0.05).min(0.4))
+            .child(title).child(body)
+    };
+    let line = |msg: String, color: Color| text(msg).font(mono(13.0, 600.0)).color(color).wrap().w_full();
+    let items = match load {
+        Load::Ready(p) => p.sections.first().map(|x| x.items.as_slice()).unwrap_or(&[]),
+        Load::Loading => {
+            return Some(sec(shelf_title(s, &id, name, i, false, pad), line(l.t("SEARCHING YOUTUBE MUSIC…", "BUSCANDO EN YOUTUBE MUSIC…").into(), muted()).px(pad)));
+        }
+        Load::Failed(e) => {
+            let q = key.strip_prefix("search:").unwrap_or("").to_string();
+            let k = key.to_string();
+            let body = col().w_full().px(pad).gap(14.0)
+                .child(line(format!("{} {}", l.t("YOUTUBE MUSIC DID NOT ANSWER:", "YOUTUBE MUSIC NO RESPONDIÓ:"), e.to_uppercase()), red()))
+                .child(row().child(button("ex-yt-retry", l.t("TRY AGAIN", "PROBAR DE NUEVO"), false).on_press(move |s: &mut State| {
+                    s.explore.pages.remove(&yt_key(&q));
+                    s.explore.load(&k);
+                })));
+            return Some(sec(shelf_title(s, &id, name, i, false, pad), body));
+        }
+    };
+    let found: Vec<Item> = if only {
+        items.to_vec()
+    } else {
+        let have: Vec<&Item> = spotify.map(|p| p.sections.iter().flat_map(|x| x.items.iter()).collect()).unwrap_or_default();
+        only_on_youtube(&have, items)
+    };
+    if found.is_empty() {
+        return only.then(|| sec(shelf_title(s, &id, name, i, false, pad), line(l.t("NOTHING FOUND ON YOUTUBE MUSIC", "NO SE ENCONTRÓ NADA EN YOUTUBE MUSIC").into(), muted()).px(pad)));
+    }
+    let open = only || all || s.explore.expanded.contains(&id);
+    let more = !only && !all && found.len() > 5;
+    let n = if open { found.len() } else { 5 };
+    let p = Page { tracks: found.into_iter().take(n).collect(), kind: "search".into(), ..Default::default() };
+    Some(sec(shelf_title(s, &id, name, i, more, pad), track_list(s, &id, &p, size)))
 }
 
 /// The content of one screen, in the scroll area.
@@ -120,6 +192,12 @@ fn screen(s: &State, key: &str, size: [f32; 2]) -> El {
             }
         }
         return out;
+    }
+    // ONLY YOUTUBE does not wait for Spotify, and shows also when Spotify failed.
+    if s.explore.filter == YOUTUBE
+        && let Some(yt) = youtube_section(s, key, None, size, true, true, 0)
+    {
+        return out.child(yt);
     }
     let page = match s.explore.page(key) {
         Some(Load::Ready(p)) => p,
@@ -377,8 +455,14 @@ fn genre_grid(s: &State, screen: &str, sec: &Section, i: usize, size: [f32; 2]) 
 fn search_results(s: &State, key: &str, page: &Page, size: [f32; 2], mut out: El) -> El {
     let l = s.lang;
     let pad = ex_pad(size);
-    let filter = FILTERS[s.explore.filter.min(FILTERS.len() - 1)];
-    if page.sections.is_empty() {
+    // The YouTube filter with the check off (or no yt-dlp) shows everything.
+    let filter = match FILTERS[s.explore.filter.min(FILTERS.len() - 1)] {
+        "youtube" => "all",
+        f => f,
+    };
+    // What only YouTube Music has goes after Spotify's songs (at the end when it found none).
+    let mut youtube = if matches!(filter, "all" | "tracks") { youtube_section(s, key, Some(page), size, false, filter == "tracks", page.sections.len()) } else { None };
+    if page.sections.is_empty() && youtube.is_none() {
         return out.child(text(l.t("NOTHING FOUND", "NO SE ENCONTRÓ NADA")).font(mono(13.0, 600.0)).color(muted()).w_full().px(pad));
     }
     for (i, sec) in page.sections.iter().enumerate() {
@@ -406,6 +490,9 @@ fn search_results(s: &State, key: &str, page: &Page, size: [f32; 2], mut out: El
                 .enter_delay((i as f32 * 0.05).min(0.4))
                 .child(shelf_title(s, &format!("{key}#tracks"), &sec.title, i, false, pad))
                 .child(track_list(s, key, &p, size)));
+            if let Some(yt) = youtube.take() {
+                out = out.child(yt);
+            }
         } else if sec.key == "genres" {
             out = out.child(genre_grid(s, key, &sec, i, size));
         } else if filter != "all" {
@@ -421,6 +508,9 @@ fn search_results(s: &State, key: &str, page: &Page, size: [f32; 2], mut out: El
         } else {
             out = out.child(shelf(s, key, &sec, i, size));
         }
+    }
+    if let Some(yt) = youtube {
+        out = out.child(yt);
     }
     out
 }
@@ -514,8 +604,11 @@ fn track_list(s: &State, screen: &str, page: &Page, size: [f32; 2]) -> El {
         };
         // The room for the names: the row less what is beside them. A longer title moves.
         let mut beside = 16.0 + 36.0 + 12.0 + 30.0 + 12.0;
+        // A set of more than an hour ("1:24:57") needs more room than a song.
+        let len = clock(t.secs as f64);
+        let len_w = mono_w(&len, 12.0).max(44.0);
         if t.secs > 0 {
-            beside += 44.0 + 12.0;
+            beside += len_w + 12.0;
         }
         if t.bpm > 0.0 && wide {
             beside += 62.0 + 12.0;
@@ -523,12 +616,23 @@ fn track_list(s: &State, screen: &str, page: &Page, size: [f32; 2]) -> El {
         if !t.key.is_empty() && wide {
             beside += 12.0 + 16.0 + mono_w(&t.key, 11.0);
         }
+        if t.youtube() {
+            beside += 12.0 + 10.0 + mono_w("YT", 11.0);
+        }
         let names_w = (size[0] - (pad - 8.0).max(0.0) * 2.0 - beside).max(60.0);
         let mut names = col().grow(1.0).min_w(0.0).gap(2.0)
             .child(ticker(&format!("tt-{screen}-{i}"), &t.title.to_uppercase(), names_w, 13.0, 700.0, ink(), false));
         let mut sub = t.subtitle.to_uppercase();
+        if !t.note.is_empty() {
+            // A YouTube video (an upload, or the artist's music video), and who uploaded it.
+            sub = format!("{sub} · VIDEO");
+            if !t.by.is_empty() {
+                sub = format!("{sub} {} {}", l.t("BY", "DE"), t.by.to_uppercase());
+            }
+        }
         if t.plays > 0 && wide {
-            sub = format!("{sub} · {} {}", short_count(t.plays), l.t("PLAYS", "REPRODUCCIONES"));
+            let what = if t.note.is_empty() { l.t("PLAYS", "REPRODUCCIONES") } else { l.t("VIEWS", "VISTAS") };
+            sub = format!("{sub} · {} {what}", short_count(t.plays));
         }
         if !sub.is_empty() {
             names = names.child(text(sub).font(mono(11.0, 500.0)).color(muted()).truncate().w_full());
@@ -543,8 +647,11 @@ fn track_list(s: &State, screen: &str, page: &Page, size: [f32; 2]) -> El {
         if !t.key.is_empty() && wide {
             r = r.child(row().h(20.0).px(6.0).center().border(2.0, ink()).child(text(t.key.clone()).font(mono(11.0, 700.0)).color(ink())));
         }
+        if t.youtube() {
+            r = r.child(row().h(20.0).px(5.0).center().fill(red()).role("img").label(l.t("From YouTube Music", "De YouTube Music")).child(text("YT").font(mono(11.0, 700.0)).color(paper())));
+        }
         if t.secs > 0 {
-            r = r.child(text(clock(t.secs as f64)).font(mono(12.0, 600.0)).color(muted()).w(44.0).align(Align::End));
+            r = r.child(text(len).font(mono(12.0, 600.0)).color(muted()).w(len_w).align(Align::End));
         }
         let uri = t.uri.clone();
         r = r.child(match at[i] {
@@ -574,7 +681,8 @@ fn track_list(s: &State, screen: &str, page: &Page, size: [f32; 2]) -> El {
                 s.explore_start(queue.clone(), k);
                 tx.wake_after(std::time::Duration::from_millis(100));
             });
-        } else if !is_album {
+        } else if !is_album && !t.youtube() {
+            // A YouTube result has no page here: only its download.
             let (uri, album) = (t.uri.clone(), t.album.clone());
             r = r.cursor(Cursor::Pointer).on_press(move |s: &mut State| s.explore.open_item(&uri, &album));
         }
@@ -588,7 +696,8 @@ fn short_count(n: u64) -> String {
     match n {
         0..=999 => n.to_string(),
         1_000..=999_999 => format!("{:.0}K", n as f64 / 1e3),
-        1_000_000..=999_999_999 => format!("{:.1}M", n as f64 / 1e6),
+        1_000_000..=9_999_999 => format!("{:.1}M", n as f64 / 1e6),
+        10_000_000..=999_999_999 => format!("{:.0}M", n as f64 / 1e6),
         _ => format!("{:.1}B", n as f64 / 1e9),
     }
 }
