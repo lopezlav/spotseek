@@ -78,9 +78,7 @@ fn on_key(s: &mut State, ev: &KeyEvent, _: &mut Tx) -> bool {
         // Space plays and pauses Explore's player (not while typing in the search field).
         Key::Text(t) if t == " " && s.phase == Phase::Idle && s.explore.open && !s.explore.query.focused && !s.settings_open && !s.login_open => {
             let Some(path) = s.explore.song().map(|x| x.path.clone()) else { return false };
-            if !s.demo {
-                s.media.toggle(&path);
-            }
+            s.explore_toggle(&path);
         }
         Key::Enter if s.phase == Phase::Idle && !s.explore.open && !s.settings_open && !s.login_open => s.start(),
         Key::Command(',') => s.settings_open = true,

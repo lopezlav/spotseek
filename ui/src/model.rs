@@ -469,8 +469,19 @@ impl State {
     pub fn explore_play(&mut self, queue: Arc<Vec<crate::explore::Song>>, at: usize) {
         let Some(path) = queue.get(at).map(|s| s.path.clone()) else { return };
         self.explore.cue(queue, at);
-        if self.handle.is_some() && !self.demo {
-            self.media.toggle(&path);
+        self.explore_toggle(&path);
+    }
+
+    /// Explore plays a song from its start: the place where a song was left is only for the
+    /// hover play of the download screen. The song that is loaded pauses and goes on.
+    pub fn explore_toggle(&mut self, path: &str) {
+        if self.handle.is_none() || self.demo {
+            return;
+        }
+        if self.media.status().path == path {
+            self.media.toggle(path);
+        } else {
+            self.media.seek(path, 0.0);
         }
     }
 
@@ -480,8 +491,8 @@ impl State {
         self.explore.cue(queue, at);
         let st = self.media.status();
         let plays = st.path == path && (st.playing || st.buffering);
-        if self.handle.is_some() && !self.demo && !plays {
-            self.media.toggle(&path);
+        if !plays {
+            self.explore_toggle(&path);
         }
     }
 

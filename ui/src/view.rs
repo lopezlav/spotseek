@@ -1441,6 +1441,8 @@ fn player(s: &State, path: &str, spotify: f64, width: f32) -> El {
     let pos = match &s.scrub {
         Some((p, f)) if p == path => *f as f64 * len,
         _ if mine => st.pos,
+        // Explore plays from the start.
+        _ if s.explore.open => 0.0,
         // Where it was left (also by a hover play).
         _ => s.media.position(path).unwrap_or(0.0),
     };
@@ -1462,7 +1464,11 @@ fn player(s: &State, path: &str, spotify: f64, width: f32) -> El {
             if s.demo || p.starts_with("demo://") {
                 return;
             }
-            s.media.toggle(&p);
+            if s.explore.open {
+                s.explore_toggle(&p);
+            } else {
+                s.media.toggle(&p);
+            }
             tx.wake_after(std::time::Duration::from_millis(100));
         })
         .child(text(if playing { "❚❚" } else { "▶" }).font(mono(if playing { 14.0 } else { 18.0 }, 600.0)).color(ink()));
