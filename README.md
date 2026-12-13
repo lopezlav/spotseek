@@ -135,9 +135,10 @@ How the engine works (`engine/src`):
   best file, and when it does not start in 15 seconds, stalls, or is much too slow while
   there are other files, take the next one. After six files, or when Soulseek has none,
   YouTube Music. Each track is converted the moment it lands.
-- `convert.rs` - the sound never goes up: an mp3 at or below the bitrate you chose is
-  copied as it is; a better mp3, FLAC, WAV or AIFF is encoded down to it; other lossy
-  formats (YouTube's opus, AAC) are encoded at no more than their own bitrate.
+- `convert.rs` - every file is an mp3 at the bitrate you chose (320 kbps by default): a
+  better mp3, FLAC, WAV, AIFF and the other formats (YouTube's opus, AAC) are encoded at
+  it. Only an mp3 that is already at or below it is copied as it is. A file from YouTube
+  still sounds like YouTube's source (about 130 to 160 kbps), whatever its bitrate says.
 - `spotify.rs`, `youtube.rs` - the public Spotify pages, and yt-dlp.
 
 In the window:

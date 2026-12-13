@@ -1,6 +1,8 @@
-//! Turns a downloaded file into the mp3 in the output folder. The sound never goes up: an mp3
-//! at or below the wanted bitrate is copied as it is; a better mp3 or a lossless file is encoded
-//! down to the wanted bitrate; another lossy format is encoded at no more than its own bitrate.
+//! Turns a downloaded file into the mp3 in the output folder, at the wanted bitrate (320 kbps
+//! unless the settings say another one). A lossless file, a better mp3 and any other format
+//! (YouTube's opus and aac too) are encoded at the wanted bitrate, so each file a download makes
+//! has it. Only an mp3 that is already at or below it is copied as it is: to encode an mp3 again
+//! makes its sound worse.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -8,9 +10,6 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use tokio::process::Command;
-
-/// mp3 bitrates, kbps.
-const STEPS: [u32; 8] = [96, 112, 128, 160, 192, 224, 256, 320];
 
 /// What the converter does with a file.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -30,11 +29,6 @@ pub struct Probe {
     pub lossless: bool,
 }
 
-/// The smallest mp3 step at or above `kbps`.
-pub fn step_up(kbps: u32) -> u32 {
-    STEPS.iter().copied().find(|s| *s + 4 >= kbps).unwrap_or(320)
-}
-
 pub fn plan(p: &Probe, target: u32) -> Plan {
     if p.lossless {
         return Plan::Encode(target);
@@ -43,8 +37,9 @@ pub fn plan(p: &Probe, target: u32) -> Plan {
         // A few kbps over (VBR, rounding) is still the same quality.
         return if p.kbps == 0 || p.kbps <= target + 8 { Plan::Copy } else { Plan::Encode(target) };
     }
-    // Another lossy format: no higher than what it has.
-    if p.kbps == 0 { Plan::Encode(target.min(192)) } else { Plan::Encode(target.min(step_up(p.kbps))) }
+    // Another lossy format (YouTube's opus or aac): the wanted bitrate, so that every file has
+    // the same one. Its sound is still what the source has.
+    Plan::Encode(target)
 }
 
 fn lossless_codec(c: &str) -> bool {
@@ -227,10 +222,10 @@ mod tests {
         assert_eq!(plan(&p("mp3", 320), 192), Plan::Encode(192), "a better mp3 goes down");
         assert_eq!(plan(&p("flac", 900), 320), Plan::Encode(320));
         assert_eq!(plan(&p("pcm_s16le", 1411), 256), Plan::Encode(256));
-        assert_eq!(plan(&p("opus", 135), 320), Plan::Encode(160), "YouTube opus: no more than it has");
-        assert_eq!(plan(&p("aac", 256), 320), Plan::Encode(256));
+        assert_eq!(plan(&p("opus", 135), 320), Plan::Encode(320), "YouTube opus: the wanted bitrate");
+        assert_eq!(plan(&p("aac", 256), 320), Plan::Encode(320));
         assert_eq!(plan(&p("aac", 256), 192), Plan::Encode(192));
-        assert_eq!(plan(&p("vorbis", 0), 320), Plan::Encode(192));
+        assert_eq!(plan(&p("vorbis", 0), 320), Plan::Encode(320));
     }
 
     #[test]
