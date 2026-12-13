@@ -1581,7 +1581,9 @@ pub(super) fn delete_control(s: &State, key: &str, path: &str, dark: bool, short
     if let Some((bad, why)) = &s.delete_error
         && bad == path
     {
-        return text(format!("{} {}", l.t("COULD NOT DELETE:", "NO SE PUDO BORRAR:"), why.to_uppercase())).key(key.to_string()).font(mono(11.0, 700.0)).color(red()).truncate().max_w(260.0);
+        // A press asks again.
+        return text(format!("{} {}", l.t("COULD NOT DELETE · TRY AGAIN:", "NO SE PUDO BORRAR · PROBAR DE NUEVO:"), why.to_uppercase())).key(key.to_string()).font(mono(11.0, 700.0)).color(red()).truncate().max_w(260.0)
+            .cursor(Cursor::Pointer).role("button").on_press(move |s: &mut State| s.ask_delete(&p));
     }
     if s.confirm_delete.as_deref() == Some(path) {
         let small = |k: String, label: &'static str, hint: &'static str, fill: Color, color: Color| {

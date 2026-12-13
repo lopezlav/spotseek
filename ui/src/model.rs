@@ -615,6 +615,8 @@ impl State {
             if uri.contains(":track:") || uri.contains(":video:") {
                 if let Some(t) = self.tracks.iter().find(|t| !t.id.is_empty() && t.id == id) {
                     return match t.state {
+                        // Its file was deleted: the usual DOWNLOAD button again.
+                        _ if t.gone => Dl::None,
                         TState::Pending | TState::Queued if self.phase == Phase::Running => Dl::Queued,
                         TState::Searching | TState::Failed | TState::YtSearch if self.phase == Phase::Running => Dl::Searching,
                         TState::Downloading | TState::YtDownload if self.phase == Phase::Running => Dl::Loading(t.progress()),
@@ -1054,7 +1056,7 @@ impl State {
             // an album or a playlist, the songs that Explore shows as downloaded (the same id,
             // or the same artist and whole title) are left out.
             let explore = !self.dl_uri.is_empty();
-            let one = explore && self.tracks.len() == 1;
+            let one = self.dl_uri.contains(":track:") || self.dl_uri.contains(":video:");
             let mut only = Vec::new();
             for (i, t) in self.tracks.iter_mut().enumerate() {
                 let had = match &lib {
@@ -2148,6 +2150,11 @@ mod tests {
         assert!(s.have_track("spotify:track:id1", "A", "One").is_none());
         assert!(s.have_track("spotify:track:id2", "B", "Two").is_some());
         assert!(s.tracks[0].gone && s.playable(0).is_none());
+        s.dl_uri = "spotify:album:4m2880jivSbbyEGAKfITCa".into();
+        s.phase = Phase::Running;
+        assert_eq!(s.dl_state("spotify:track:id1", ""), Dl::None, "a deleted song can be downloaded again");
+        s.dl_uri.clear();
+        s.phase = Phase::Idle;
         let d = s.detail_of("c0").unwrap();
         assert!(d.path.is_empty() && d.bad && d.status == "FILE DELETED");
         // The other song of the player's list is still the one in the player.
@@ -2199,7 +2206,8 @@ mod tests {
         assert!(s.phase == Phase::Running && s.in_explore());
         assert!(s.dl_uri == "spotify:track:0dEIca2nhcxDUV8C5QkPYb" && s.dl_queue.is_empty() && s.tracks.is_empty());
         assert_eq!(s.have_item(&item).as_deref(), Some("/music/A - One.mp3"));
-        // One song that was asked for downloads, also when a file with its names is there.
+        // One song that was asked for downloads, also when a file with its names is there. (A
+        // single with one song is an album: there the song that is there is left out.)
         *s.library.lock().unwrap() = Some(Library::with_ids(&[("0dEIca2nhcxDUV8C5QkPYb", "/music/X - Other.mp3")]));
         s.apply(ev(r#"{"ev":"collection","name":"Other","kind":"track","artist":"X","tracks":[{"artist":"X","title":"Other","duration":200,"id":"0dEIca2nhcxDUV8C5QkPYb"}]}"#));
         assert_eq!(s.tracks[0].state, TState::Pending);
