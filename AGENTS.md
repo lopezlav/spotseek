@@ -53,8 +53,11 @@
 - Explore's search can also ask YouTube Music (the "+ YOUTUBE MUSIC" check, off by default): no
   account and no API key, it uses the requests of YouTube Music's web player
   (`engine/src/ytmusic.rs`). Results are songs and videos (uploads: bootlegs, edits, sets). The
-  window hides the ones that the Spotify results already have (the first artist, the whole title
-  and the length; `only_on_youtube` in `ui/src/explore.rs`); the ONLY YOUTUBE filter shows all.
+  list "More on YouTube Music" leaves out the ones that the Spotify results of that search
+  already show (the first artist, the whole title and the length; `more_on_youtube` in
+  `ui/src/explore.rs`), and it puts uploads first. It makes no claim that Spotify does not have
+  a song: a measurement showed that Spotify has most of the songs in it. The ONLY YOUTUBE filter
+  shows all.
   A YouTube result (`youtube:video:ID`), or a pasted YouTube link, is downloaded from that exact
   video with yt-dlp: no Soulseek search, and no Soulseek sign-in. Without yt-dlp the check is
   off and says so; the rest of the app works. `SPOTSEEK_EXPLORE=youtube:words` opens that search

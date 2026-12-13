@@ -485,7 +485,7 @@ fn scene_explore_search(s: &mut State) {
     explore_scene(s, "search:bicep", "search");
 }
 
-/// The search with the YouTube Music check on: what only YouTube has, after Spotify's songs.
+/// The search with the YouTube Music check on: more from YouTube Music, after Spotify's songs.
 fn scene_explore_youtube(s: &mut State) {
     scene_explore_search(s);
     s.explore.yt_on = true;

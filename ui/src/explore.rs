@@ -180,7 +180,7 @@ fn same_key(artist: &str, title: &str) -> String {
 /// The YouTube Music results that the Spotify results do not have already: another song, or
 /// the same names with another length (an extended version, an edit). The artist's own music
 /// video of a Spotify song is that song, whatever its length.
-pub fn only_on_youtube(spotify: &[&Item], youtube: &[Item]) -> Vec<Item> {
+pub fn more_on_youtube(spotify: &[&Item], youtube: &[Item]) -> Vec<Item> {
     let have: Vec<(String, u32)> = spotify.iter().filter(|t| t.kind == "track").map(|t| (same_key(&t.subtitle, &t.title), t.secs)).collect();
     youtube
         .iter()
@@ -629,7 +629,7 @@ mod tests {
             yt("Glue (Mixed)", "BICEP", 240, ""),            // the same version, other punctuation
             yt("Glue", "Bakemono", 189, ""),                 // another artist
         ];
-        let left = only_on_youtube(&spotify, &youtube);
+        let left = more_on_youtube(&spotify, &youtube);
         let left: Vec<(&str, &str, u32)> = left.iter().map(|i| (i.title.as_str(), i.subtitle.as_str(), i.secs)).collect();
         assert_eq!(left, vec![("Glue", "Bicep", 480), ("Opal (Four Tet Remix)", "Bicep", 495), ("Glue", "Bakemono", 189)]);
         assert_eq!(without_feat("X (feat. Clara La San) [Edit]"), "X [Edit]");

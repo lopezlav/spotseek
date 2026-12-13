@@ -5,7 +5,7 @@
 use super::*;
 use std::sync::Arc;
 
-use crate::explore::{BROWSE, FILTERS, HOME, Item, Load, Page, Section, Song, YOUTUBE, only_on_youtube, yt_key};
+use crate::explore::{BROWSE, FILTERS, HOME, Item, Load, Page, Section, Song, YOUTUBE, more_on_youtube, yt_key};
 
 /// PASTE | EXPLORE, at the top of the paste screen and of Explore.
 pub(super) fn tabs(s: &State) -> El {
@@ -33,14 +33,15 @@ pub(super) fn explore(s: &State, size: [f32; 2]) -> El {
     let pad = ex_pad(size);
     let e = &s.explore;
     let cur = e.current().to_string();
-    let mut top = row().key("ex-top").w_full().gap(14.0).center_y().child(tabs(s)).child(el().grow(1.0));
+    // BACK is at the left, next to the tabs (the tabs stay where they are when it shows).
+    let mut top = row().key("ex-top").w_full().gap(if v { 14.0 } else { 22.0 }).center_y().child(tabs(s));
     if e.stack.len() > 1 {
-        if !v || e.stack.len() > 2 {
-            top = top.child(link_text("ex-home", l.t("START", "INICIO")).on_press(|s: &mut State| s.explore.home()));
-        }
         top = top.child(link_text("ex-back", l.t("← BACK", "← VOLVER")).on_press(|s: &mut State| {
             s.explore.back();
         }));
+        if !v || e.stack.len() > 2 {
+            top = top.child(link_text("ex-home", l.t("START", "INICIO")).on_press(|s: &mut State| s.explore.home()));
+        }
     }
     // The big word shrinks to a band: the paste screen's headline melts into it.
     let head_h = if size[1] < 640.0 { 0.0 } else if v { ((size[0] - pad * 2.0) / 5.2).clamp(46.0, 96.0) } else { 104.0 };
@@ -126,7 +127,8 @@ fn youtube_section(s: &State, key: &str, spotify: Option<&Page>, size: [f32; 2],
     let pad = ex_pad(size);
     let load = s.explore.youtube(key)?;
     let id = format!("{key}#youtube");
-    let name = if only { "YouTube Music" } else { l.t("Only on YouTube Music", "Solo en YouTube Music") };
+    // No claim about Spotify: the list only leaves out what the Spotify results above show.
+    let name = if only { "YouTube Music" } else { l.t("More on YouTube Music", "Más en YouTube Music") };
     let sec = |title: El, body: El| {
         col().key(format!("sec-{id}")).w_full().gap(10.0)
             .transition(Transition::offset(0.0, 18.0).combined(Transition::opacity()))
@@ -155,7 +157,15 @@ fn youtube_section(s: &State, key: &str, spotify: Option<&Page>, size: [f32; 2],
         items.to_vec()
     } else {
         let have: Vec<&Item> = spotify.map(|p| p.sections.iter().flat_map(|x| x.items.iter()).collect()).unwrap_or_default();
-        only_on_youtube(&have, items)
+        let mut more = more_on_youtube(&have, items);
+        // Uploads first (bootlegs, edits, sets: what Spotify does not have), then the artist's
+        // music videos, then songs.
+        more.sort_by_key(|t| match t.note.as_str() {
+            "video" => 0,
+            "clip" => 1,
+            _ => 2,
+        });
+        more
     };
     if found.is_empty() {
         return only.then(|| sec(shelf_title(s, &id, name, i, false, pad), line(l.t("NOTHING FOUND ON YOUTUBE MUSIC", "NO SE ENCONTRÓ NADA EN YOUTUBE MUSIC").into(), muted()).px(pad)));
@@ -624,10 +634,15 @@ fn track_list(s: &State, screen: &str, page: &Page, size: [f32; 2]) -> El {
             .child(ticker(&format!("tt-{screen}-{i}"), &t.title.to_uppercase(), names_w, 13.0, 700.0, ink(), false));
         let mut sub = t.subtitle.to_uppercase();
         if !t.note.is_empty() {
-            // A YouTube video (an upload, or the artist's music video), and who uploaded it.
-            sub = format!("{sub} · VIDEO");
-            if !t.by.is_empty() {
-                sub = format!("{sub} {} {}", l.t("BY", "DE"), t.by.to_uppercase());
+            // A YouTube video: the artist's own music video, or an upload and who uploaded it.
+            // YouTube says which one it is.
+            if t.note == "clip" {
+                sub = format!("{sub} · {}", l.t("MUSIC VIDEO", "VIDEO OFICIAL"));
+            } else {
+                sub = format!("{sub} · {}", l.t("UPLOAD", "SUBIDA"));
+                if !t.by.is_empty() {
+                    sub = format!("{sub} {} {}", l.t("BY", "DE"), t.by.to_uppercase());
+                }
             }
         }
         if t.plays > 0 && wide {
