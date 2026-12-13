@@ -101,6 +101,8 @@ pub struct Track {
     /// The file that grows while it downloads (for the preview player), and its format.
     pub part: String,
     pub format: String,
+    /// The person deleted its file.
+    pub gone: bool,
 }
 
 impl Track {
@@ -313,6 +315,23 @@ pub struct State {
     /// Explore items that wait for the current session to end (one Soulseek login: one
     /// session at a time).
     pub dl_queue: std::collections::VecDeque<String>,
+    /// DELETE was pressed for this file: it waits for YES or NO.
+    pub confirm_delete: Option<String>,
+    /// The file that could not be deleted, and why.
+    pub delete_error: Option<(String, String)>,
+}
+
+/// Moves a file to the system trash. On a disk with no trash, the file is removed.
+fn to_trash(path: &str) -> Result<(), String> {
+    #[allow(unused_mut)]
+    let mut ctx = trash::TrashContext::default();
+    // macOS: with no Finder (no sound, and no question about the control of Finder).
+    #[cfg(target_os = "macos")]
+    {
+        use trash::macos::{DeleteMethod, TrashContextExtMacos};
+        ctx.set_delete_method(DeleteMethod::NsFileManager);
+    }
+    ctx.delete(path).map_err(|e| e.to_string()).or_else(|_| std::fs::remove_file(path).map_err(|e| e.to_string()))
 }
 
 /// What Explore shows for a song, an album or a playlist that a download touches.
@@ -413,6 +432,8 @@ impl State {
             have: Arc::default(),
             dl_uri: String::new(),
             dl_queue: Default::default(),
+            confirm_delete: None,
+            delete_error: None,
         }
     }
 
@@ -473,6 +494,50 @@ impl State {
             self.settings.save();
         }
         self.explore.set_youtube(on);
+    }
+
+    /// DELETE on a downloaded song: the first step. Nothing is deleted before YES.
+    pub fn ask_delete(&mut self, path: &str) {
+        self.delete_error = None;
+        self.confirm_delete = Some(path.to_string());
+    }
+
+    /// YES: the file goes to the system trash (it can come back from there), and the app
+    /// forgets it: the player stops it, and its marks go away.
+    pub fn delete_file(&mut self, path: &str) {
+        self.confirm_delete = None;
+        if path.is_empty() {
+            return;
+        }
+        // Scenes, tests and the demo have no real files.
+        if self.persist && !path.starts_with("demo://") && std::path::Path::new(path).exists() {
+            // The player lets go of the file first.
+            if self.media.status().path == path {
+                self.media.stop();
+            }
+            if let Err(e) = to_trash(path) {
+                self.delete_error = Some((path.to_string(), e));
+                return;
+            }
+        } else if self.media.status().path == path {
+            self.media.stop();
+        }
+        self.explore.forget_file(path);
+        for lib in [&self.have, &self.library] {
+            if let Some(l) = lib.lock().unwrap().as_mut() {
+                l.forget(path);
+            }
+        }
+        for t in &mut self.tracks {
+            if t.path == path {
+                t.path.clear();
+                t.gone = true;
+            }
+            if t.have == path {
+                t.have.clear();
+                t.gone = true;
+            }
+        }
     }
 
     /// Explore is on the screen. It stays there while a session runs.
@@ -1439,7 +1504,7 @@ impl State {
     /// The file of track `i` that can play now: the mp3, the one already in the folder, or the
     /// part of a Soulseek download that is on disk.
     pub fn playable(&self, i: usize) -> Option<String> {
-        let t = self.tracks.get(i)?;
+        let t = self.tracks.get(i).filter(|t| !t.gone)?;
         if !t.path.is_empty() && !t.path.starts_with("demo://") {
             return Some(t.path.clone());
         }
@@ -1528,6 +1593,7 @@ impl State {
         let pct = if t.total > 0 { t.bytes * 100 / t.total } else { 0 };
         let l = self.lang;
         let status = match t.state {
+            _ if t.gone => l.t("FILE DELETED", "ARCHIVO BORRADO").into(),
             _ if t.choosing(self.manual) => l.t("PICK A FILE BELOW", "ELEGÍ UN ARCHIVO ABAJO").into(),
             TState::Pending => l.t("WAITING", "ESPERANDO").into(),
             TState::Searching => l.t("SEARCHING SOULSEEK", "BUSCANDO EN SOULSEEK").into(),
@@ -1541,7 +1607,9 @@ impl State {
             TState::Queued => l.t("WILL DOWNLOAD AGAIN", "SE VA A DESCARGAR DE NUEVO").into(),
             TState::Skipped => l.t("ALREADY IN YOUR FOLDER · SKIPPED", "YA ESTÁ EN TU CARPETA · SALTEADA").into(),
         };
-        let path = if !t.path.is_empty() {
+        let path = if t.gone {
+            String::new()
+        } else if !t.path.is_empty() {
             t.path.clone()
         } else if !t.have.is_empty() {
             t.have.clone()
@@ -1570,7 +1638,7 @@ impl State {
             finished,
             cover: if self.kind == "playlist" { String::new() } else { self.cover.clone() },
             moved: false,
-            bad: t.state == TState::Missing,
+            bad: t.state == TState::Missing || t.gone,
             preview,
         }
     }
@@ -2045,6 +2113,45 @@ mod tests {
         assert!(s.have_item(&yt("lXc8EHmFXOM", "Glue", "")).is_some(), "the song of the release is the Spotify song");
         assert!(s.have_item(&yt("upload00002", "Glue", "video")).is_none(), "an upload with the same names can be another version");
         assert!(s.have_item(&yt("upload00001", "Something else", "video")).is_some(), "the video that was downloaded");
+    }
+
+    /// A real file goes to the trash (run by hand: it leaves a small file in the trash).
+    #[test]
+    #[ignore]
+    fn a_deleted_file_goes_to_the_trash() {
+        let p = std::env::temp_dir().join(format!("spotseek-delete-test-{}.mp3", std::process::id()));
+        std::fs::write(&p, b"x").unwrap();
+        to_trash(&p.to_string_lossy()).unwrap();
+        assert!(!p.exists());
+    }
+
+    /// DELETE has two steps, and after YES the app forgets the file everywhere.
+    #[test]
+    fn delete_asks_first_then_the_file_is_forgotten() {
+        let mut s = State::new(None);
+        let path = "/music/A - One.mp3";
+        *s.have.lock().unwrap() = Some(Library::with_ids(&[("id1", path), ("id2", "/music/B - Two.mp3")]));
+        s.tracks = vec![Track { state: TState::Done, path: path.into(), id: "id1".into(), ..Track::new("A", "One") }];
+        let song = |p: &str| crate::explore::Song { path: p.into(), ..Default::default() };
+        s.explore.cue(Arc::new(vec![song(path), song("/music/B - Two.mp3")]), 1);
+        s.ask_delete(path);
+        assert_eq!(s.confirm_delete.as_deref(), Some(path));
+        assert!(s.have_track("spotify:track:id1", "A", "One").is_some(), "nothing is deleted before YES");
+        s.confirm_delete = None;
+        assert!(s.have_track("spotify:track:id1", "A", "One").is_some(), "NO keeps the file");
+        s.ask_delete(path);
+        s.delete_file(path);
+        assert!(s.confirm_delete.is_none());
+        assert!(s.have_track("spotify:track:id1", "A", "One").is_none());
+        assert!(s.have_track("spotify:track:id2", "B", "Two").is_some());
+        assert!(s.tracks[0].gone && s.playable(0).is_none());
+        let d = s.detail_of("c0").unwrap();
+        assert!(d.path.is_empty() && d.bad && d.status == "FILE DELETED");
+        // The other song of the player's list is still the one in the player.
+        assert_eq!(s.explore.queue.len(), 1);
+        assert_eq!(s.explore.song().map(|x| x.path.as_str()), Some("/music/B - Two.mp3"));
+        s.delete_file("/music/B - Two.mp3");
+        assert!(s.explore.song().is_none(), "the player closes when its song is deleted");
     }
 
     /// DOWNLOAD in Explore: Explore stays, the songs show their state, nothing is asked, and

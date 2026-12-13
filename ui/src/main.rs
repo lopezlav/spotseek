@@ -590,6 +590,13 @@ fn scene_explore_downloaded(s: &mut State) {
     s.stage = "done".into();
 }
 
+/// DELETE was pressed on the song in the player: the question with YES and NO, in the player
+/// and in the row of that song.
+fn scene_explore_delete(s: &mut State) {
+    scene_explore_player(s);
+    s.confirm_delete = Some("demo://ram-2".into());
+}
+
 fn scene_explore_playlist(s: &mut State) {
     explore_scene(s, "spotify:playlist:37i9dQZF1DX8tZsk68tuDw", "playlist");
 }
@@ -644,6 +651,7 @@ fn main() {
             ("explore-youtube-only", scene_explore_youtube_only),
             ("explore-youtube-off", scene_explore_youtube_off),
             ("explore-private", scene_explore_private),
+            ("explore-delete", scene_explore_delete),
             ("explore-downloading", scene_explore_downloading),
             ("explore-downloaded", scene_explore_downloaded),
             ("explore-artist", scene_explore_artist),

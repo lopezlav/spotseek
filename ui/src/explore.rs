@@ -311,6 +311,21 @@ impl Explore {
         self.song()
     }
 
+    /// A file was deleted: it leaves the player's list. When it was the song in the player,
+    /// the player closes.
+    pub fn forget_file(&mut self, path: &str) {
+        let Some(k) = self.queue.iter().position(|s| s.path == path) else { return };
+        if k == self.at {
+            return self.close_player();
+        }
+        let mut q: Vec<Song> = self.queue.iter().cloned().collect();
+        q.remove(k);
+        if k < self.at {
+            self.at -= 1;
+        }
+        self.queue = std::sync::Arc::new(q);
+    }
+
     pub fn close_player(&mut self) {
         self.queue = Default::default();
         self.at = 0;

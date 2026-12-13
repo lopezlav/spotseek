@@ -849,6 +849,11 @@ fn track_list(s: &State, screen: &str, page: &Page, size: [f32; 2]) -> El {
         if t.youtube() {
             beside += 12.0 + 10.0 + mono_w("YT", 11.0);
         }
+        // A downloaded song has DELETE (in a narrow window it is in the player only).
+        let del = at[i].filter(|_| wide).map(|k| songs[k].path.clone());
+        if let Some(p) = &del {
+            beside += 12.0 + delete_w(s, p, true);
+        }
         let names_w = (size[0] - (pad - 8.0).max(0.0) * 2.0 - beside).max(60.0);
         let mut names = col().grow(1.0).min_w(0.0).gap(2.0)
             .child(ticker(&format!("tt-{screen}-{i}"), &t.title.to_uppercase(), names_w, 13.0, 700.0, ink(), false));
@@ -887,6 +892,9 @@ fn track_list(s: &State, screen: &str, page: &Page, size: [f32; 2]) -> El {
         }
         if t.secs > 0 {
             r = r.child(text(len).font(mono(12.0, 600.0)).color(muted()).w(len_w).align(Align::End));
+        }
+        if let Some(p) = &del {
+            r = r.child(delete_control(s, &format!("trdel-{screen}-{i}"), p, false, true));
         }
         let uri = t.uri.clone();
         r = r.child(match at[i] {
@@ -980,20 +988,22 @@ fn player_bar(s: &State, size: [f32; 2]) -> El {
             .child(text(sub).font(mono(11.0, 500.0)).color(paper().alpha(0.6)).truncate().w(w))
     };
     let secs = song.secs as f64;
+    let del_w = delete_w(s, &song.path, true);
+    let delete = delete_control(s, "exp-delete", &song.path, true, true);
     let bar = if tight(size) {
         // Two lines: what plays and the buttons, then play and the waveform.
         let w = size[0] - 24.0;
-        let names_w = (w - 40.0 - 30.0 * 3.0 - 8.0 * 4.0).max(60.0);
+        let names_w = (w - 40.0 - 30.0 * 3.0 - 8.0 * 5.0 - del_w).max(40.0);
         col().w_full().px(12.0).py(10.0).gap(8.0)
             .child(row().w_full().gap(8.0).center_y()
                 .child(drags(pic(s, "exp-cover".into(), &song.image, &song.title, 40.0, false, at), &song.path))
-                .child(names(names_w)).child(prev).child(next).child(close))
+                .child(names(names_w)).child(delete).child(prev).child(next).child(close))
             .child(player(s, &song.path, secs, w + C_PAD * 2.0))
     } else {
         let pad = ex_pad(size);
         let names_w = (size[0] * 0.2).clamp(150.0, 260.0);
         let live = if on { 64.0 + 14.0 } else { 0.0 };
-        let player_w = (size[0] - pad * 2.0 - 52.0 - names_w - 60.0 - live - 70.0 - 30.0 - 14.0 * 6.0).max(120.0);
+        let player_w = (size[0] - pad * 2.0 - 52.0 - names_w - 60.0 - live - 70.0 - del_w - 30.0 - 14.0 * 7.0).max(120.0);
         let mut r = row().w_full().px(pad).py(10.0).gap(14.0).center_y()
             .child(drags(pic(s, "exp-cover".into(), &song.image, &song.title, 52.0, false, at), &song.path))
             .child(names(names_w))
@@ -1002,7 +1012,7 @@ fn player_bar(s: &State, size: [f32; 2]) -> El {
         if on {
             r = r.child(live_line(&s.media.levels(), 64.0, 26.0, yellow()));
         }
-        r.child(file).child(close)
+        r.child(file).child(delete).child(close)
     };
     bar.key("ex-player").fill(ink()).transition(Transition::offset(0.0, 24.0).combined(Transition::opacity()))
 }

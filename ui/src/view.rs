@@ -1352,6 +1352,9 @@ fn detail_panel(s: &State, key: &str, d: &Detail, width: f32) -> El {
         links = links.child(text(l.t("SHOW IN FOLDER ↗", "MOSTRAR EN LA CARPETA ↗")).key("reveal").font(mono(12.0, 600.0)).color(paper()).cursor(Cursor::Pointer).role("link")
             .on_press(move |_: &mut State| reveal(&p)));
     }
+    if !d.path.is_empty() && !d.preview {
+        links = links.child(delete_control(s, "delete", &d.path, true, false));
+    }
     if !d.url.is_empty() {
         let u = d.url.clone();
         links = links.child(text(l.t("OPEN ON YOUTUBE ↗", "ABRIR EN YOUTUBE ↗")).key("yt").font(mono(12.0, 600.0)).color(paper()).cursor(Cursor::Pointer).role("link")
@@ -1569,6 +1572,55 @@ fn player(s: &State, path: &str, spotify: f64, width: f32) -> El {
 }
 
 /// Shows the file in Finder / Explorer.
+/// DELETE for a downloaded file, in two steps: the word, then the question with YES and NO.
+/// `dark`: it is on an ink band. `short`: there is little room (a row of a list).
+pub(super) fn delete_control(s: &State, key: &str, path: &str, dark: bool, short: bool) -> El {
+    let l = s.lang;
+    let fg = if dark { paper() } else { ink() };
+    let p = path.to_string();
+    if let Some((bad, why)) = &s.delete_error
+        && bad == path
+    {
+        return text(format!("{} {}", l.t("COULD NOT DELETE:", "NO SE PUDO BORRAR:"), why.to_uppercase())).key(key.to_string()).font(mono(11.0, 700.0)).color(red()).truncate().max_w(260.0);
+    }
+    if s.confirm_delete.as_deref() == Some(path) {
+        let small = |k: String, label: &'static str, hint: &'static str, fill: Color, color: Color| {
+            row().key(k).h(24.0).px(8.0).center().fill(fill).border(2.0, if fill == Color::TRANSPARENT { fg } else { fill }).cursor(Cursor::Pointer).role("button").label(hint)
+                .hover(yellow())
+                .child(text(label).font(mono(11.0, 700.0)).color(color))
+        };
+        let (yes, no) = delete_words(l);
+        return row().key(key.to_string()).gap(8.0).center_y()
+            .child(text(delete_question(l, short)).font(mono(12.0, 700.0)).color(if dark { yellow() } else { red() }))
+            .child(small(format!("{key}-yes"), yes, l.t("Yes, delete the file", "Sí, borrar el archivo"), red(), paper()).on_press(move |s: &mut State| s.delete_file(&p)))
+            .child(small(format!("{key}-no"), no, l.t("No, keep the file", "No, dejar el archivo"), Color::TRANSPARENT, fg).on_press(|s: &mut State| s.confirm_delete = None));
+    }
+    text(l.t("DELETE", "BORRAR")).key(key.to_string()).font(mono(12.0, if short { 600.0 } else { 700.0 })).color(if short && !dark { muted() } else { fg }).cursor(Cursor::Pointer).role("button")
+        .label(l.t("Delete the file", "Borrar el archivo"))
+        .on_press(move |s: &mut State| s.ask_delete(&p))
+}
+
+fn delete_question(l: Lang, short: bool) -> &'static str {
+    if short { l.t("DELETE?", "¿BORRAR?") } else { l.t("MOVE THE FILE TO THE TRASH?", "¿MANDAR EL ARCHIVO A LA PAPELERA?") }
+}
+
+fn delete_words(l: Lang) -> (&'static str, &'static str) {
+    (l.t("YES", "SÍ"), "NO")
+}
+
+/// The width of `delete_control` now.
+pub(super) fn delete_w(s: &State, path: &str, short: bool) -> f32 {
+    let l = s.lang;
+    if s.delete_error.as_ref().is_some_and(|(p, _)| p == path) {
+        return 260.0;
+    }
+    if s.confirm_delete.as_deref() == Some(path) {
+        let (yes, no) = delete_words(l);
+        return mono_w(delete_question(l, short), 12.0) + 8.0 * 2.0 + mono_w(yes, 11.0) + mono_w(no, 11.0) + 16.0 * 2.0;
+    }
+    mono_w(l.t("DELETE", "BORRAR"), 12.0)
+}
+
 pub fn reveal(path: &str) {
     let mut cmd = if cfg!(target_os = "macos") {
         let mut c = std::process::Command::new("open");

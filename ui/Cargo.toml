@@ -24,6 +24,8 @@ id3 = "1.17.2"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 sys-locale = "0.3.2"
 keyring = { version = "3", features = ["apple-native", "windows-native"] }
+# DELETE moves the file to the system trash (it can come back from there).
+trash = "5"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects"] }
