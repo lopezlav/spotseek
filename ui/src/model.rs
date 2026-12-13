@@ -400,12 +400,9 @@ impl State {
                 self.explore_download(&format!("youtube:video:{id}"));
                 return;
             }
-            match crate::explore::uri_of_link(text) {
-                Some(uri) => self.explore.open_item(&uri, ""),
-                None => {
-                    self.explore.query.replace_text(text.trim());
-                    self.explore.search();
-                }
+            if !self.explore.open_link(text) {
+                self.explore.query.replace_text(text.trim());
+                self.explore.search();
             }
             return;
         }
@@ -431,6 +428,17 @@ impl State {
     pub fn link_url(&self) -> Option<String> {
         // A YouTube link (Explore's YouTube results) downloads that video.
         spotify_link(&self.link.text).or_else(|| crate::explore::youtube_id(&self.link.text).map(|id| format!("https://music.youtube.com/watch?v={id}")))
+    }
+
+    /// Enter in Explore's search field: a YouTube link downloads that video, a Spotify link
+    /// opens its page, other text is a search.
+    pub fn explore_search(&mut self) {
+        if let Some(id) = crate::explore::youtube_id(&self.explore.query.text) {
+            self.explore.query.replace_text("");
+            self.explore_download(&format!("youtube:video:{id}"));
+            return;
+        }
+        self.explore.search();
     }
 
     /// Explore's check: a search also asks YouTube Music.

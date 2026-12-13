@@ -534,6 +534,14 @@ fn scene_explore_playlist(s: &mut State) {
     explore_scene(s, "spotify:playlist:37i9dQZF1DX8tZsk68tuDw", "playlist");
 }
 
+/// A pasted link of a private playlist: the screen says so.
+fn scene_explore_private(s: &mut State) {
+    scene_explore(s);
+    let key = "spotify:playlist:0000000000000000000000";
+    s.explore.stack.push(key.into());
+    s.explore.pages.insert(key.into(), explore::Load::Failed("not_found".into()));
+}
+
 fn scene_explore_loading(s: &mut State) {
     s.explore.open = true;
     s.explore.pages.insert(explore::HOME.into(), explore::Load::Loading);
@@ -575,6 +583,7 @@ fn main() {
             ("explore-youtube", scene_explore_youtube),
             ("explore-youtube-only", scene_explore_youtube_only),
             ("explore-youtube-off", scene_explore_youtube_off),
+            ("explore-private", scene_explore_private),
             ("explore-artist", scene_explore_artist),
             ("explore-album", scene_explore_album),
             ("explore-playlist", scene_explore_playlist),

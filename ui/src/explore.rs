@@ -194,6 +194,16 @@ pub fn more_on_youtube(spotify: &[&Item], youtube: &[Item]) -> Vec<Item> {
 
 /// `https://open.spotify.com/intl-es/album/ID?si=…` → `spotify:album:ID` (what Explore can open).
 pub fn uri_of_link(link: &str) -> Option<String> {
+    // The uri itself ("spotify:album:ID"), as Spotify's "copy URI" gives it.
+    let t = link.trim();
+    let mut p = t.split(':');
+    if let (Some("spotify"), Some(kind), Some(id), None) = (p.next(), p.next(), p.next(), p.next())
+        && ["playlist", "album", "artist", "track", "user"].contains(&kind)
+        && !id.is_empty()
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-')
+    {
+        return Some(t.to_string());
+    }
     for kind in ["playlist", "album", "artist", "track", "user"] {
         let tag = format!("/{kind}/");
         if let Some(i) = link.find(&tag) {
@@ -204,6 +214,12 @@ pub fn uri_of_link(link: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// The text is a Spotify link (also one that Explore cannot open: a podcast, an episode).
+pub fn spotify_link(text: &str) -> bool {
+    let t = text.trim();
+    !t.contains(char::is_whitespace) && (t.contains("open.spotify.com/") || t.contains("spotify.link/") || t.starts_with("spotify:"))
 }
 
 struct Proc {
@@ -413,9 +429,8 @@ impl Explore {
         if q.is_empty() {
             return;
         }
-        if let Some(uri) = uri_of_link(&q) {
+        if self.open_link(&q) {
             self.query = TextEdit::new("");
-            self.open_item(&uri, "");
             return;
         }
         let key = search_key(&q);
@@ -429,6 +444,21 @@ impl Explore {
         self.pages.remove(&key);
         self.pages.remove(&yt_key(&q));
         self.go(&key);
+    }
+
+    /// A pasted or typed Spotify link opens its page: a playlist, an album, an artist, a song
+    /// (its album) or a profile. A link of another kind opens a screen that says so. False: the
+    /// text is not a Spotify link.
+    pub fn open_link(&mut self, text: &str) -> bool {
+        match uri_of_link(text) {
+            Some(uri) => self.open_item(&uri, ""),
+            None if spotify_link(text) => {
+                self.highlight.clear();
+                self.go(&format!("link:{}", text.trim()));
+            }
+            None => return false,
+        }
+        true
     }
 
     /// Opens an item: a track opens its album, with the track marked.
@@ -454,6 +484,11 @@ impl Explore {
         }
         if key.starts_with("spotify:user:") {
             self.pages.insert(key.into(), Load::Failed("profile".into()));
+            return;
+        }
+        // A Spotify link that is not a playlist, an album, an artist or a song.
+        if key.starts_with("link:") {
+            self.pages.insert(key.into(), Load::Failed("link".into()));
             return;
         }
         let req = if key == HOME {
@@ -605,6 +640,17 @@ mod tests {
         assert_eq!(web_link("nothing"), None);
         assert_eq!(uri_of_link("https://open.spotify.com/intl-es/artist/4tZwfgrHOc3mvqYlEYSvVi?si=x").as_deref(), Some("spotify:artist:4tZwfgrHOc3mvqYlEYSvVi"));
         assert_eq!(uri_of_link("daft punk"), None);
+        assert_eq!(uri_of_link(" spotify:playlist:37i9dQZF1DX8tZsk68tuDw ").as_deref(), Some("spotify:playlist:37i9dQZF1DX8tZsk68tuDw"));
+        assert_eq!(uri_of_link("spotify:show:2MAi0BvDc6GTFvKFPXnkCL"), None);
+        // A podcast link is a Spotify link that Explore cannot open: not a text to search.
+        assert!(spotify_link("https://open.spotify.com/show/2MAi0BvDc6GTFvKFPXnkCL?si=x"));
+        assert!(!spotify_link("daft punk spotify:"));
+        let mut e = Explore::new(None, false);
+        assert!(e.open_link("https://open.spotify.com/episode/abc"));
+        assert_eq!(e.page(e.current()).map(|l| matches!(l, Load::Failed(x) if x == "link")), Some(true));
+        assert!(e.open_link("https://open.spotify.com/user/someone"));
+        assert_eq!(e.page(e.current()).map(|l| matches!(l, Load::Failed(x) if x == "profile")), Some(true));
+        assert!(!e.open_link("daft punk"));
         assert_eq!(web_link("youtube:video:lXc8EHmFXOM").as_deref(), Some("https://music.youtube.com/watch?v=lXc8EHmFXOM"));
         assert_eq!(youtube_id("https://music.youtube.com/watch?v=lXc8EHmFXOM&si=abc").as_deref(), Some("lXc8EHmFXOM"));
         assert_eq!(youtube_id("https://www.youtube.com/watch?list=PL1&v=-h6PCkfTBcc").as_deref(), Some("-h6PCkfTBcc"));

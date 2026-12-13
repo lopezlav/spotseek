@@ -48,12 +48,12 @@ pub(super) fn explore(s: &State, size: [f32; 2]) -> El {
     let field = text_input(&e.query, mono(if tight(size) { 16.0 } else { 20.0 }, 500.0)).key("ex-query").single_line().w_full().caret(ink(), red().alpha(0.25))
         .color(ink()).placeholder(if vertical(size) { l.t("SEARCH SPOTIFY…", "BUSCÁ EN SPOTIFY…") } else { l.t("SEARCH SONGS, ARTISTS, ALBUMS, PLAYLISTS…", "BUSCÁ CANCIONES, ARTISTAS, ÁLBUMES, PLAYLISTS…") }, muted())
         .on_edit(|s: &mut State| &mut s.explore.query)
-        .on_submit(|s: &mut State, _: &mut Tx| s.explore.search());
+        .on_submit(|s: &mut State, _: &mut Tx| s.explore_search());
     let typed = !e.query.text.trim().is_empty();
     let go = row().key("ex-go").size(44.0, 44.0).center().cursor(Cursor::Pointer).role("button").label(l.t("Search", "Buscar"))
         .fill(if typed { ink() } else { ink().alpha(0.12) })
         .hover(red())
-        .on_press(|s: &mut State| s.explore.search())
+        .on_press(|s: &mut State| s.explore_search())
         .child(text("→").font(mono(24.0, 600.0)).color(paper()));
     let search = row().key("ex-search").w_full().gap(12.0).center_y()
         .child(col().grow(1.0).min_w(0.0).gap(4.0).child(field)
@@ -255,13 +255,49 @@ fn shelf_name(l: Lang, sec: &Section, page: &Page) -> String {
 /// LOADING, or what went wrong with TRY AGAIN.
 fn state_line(s: &State, key: &str, load: Option<&Load>, pad: f32) -> El {
     let l = s.lang;
-    let (msg, failed) = match load {
-        Some(Load::Failed(e)) if e == "profile" => (l.t("PROFILES ARE NOT IN SPOTSEEK YET.", "LOS PERFILES TODAVÍA NO ESTÁN EN SPOTSEEK.").to_string(), false),
-        Some(Load::Failed(e)) => (format!("{} {}", l.t("SPOTIFY DID NOT ANSWER:", "SPOTIFY NO RESPONDIÓ:"), e.to_uppercase()), true),
-        _ => (l.t("LOADING…", "CARGANDO…").to_string(), false),
+    // What cannot show is said in words: a profile, a link of another kind, a thing that is
+    // private or gone. Only a failed request has TRY AGAIN.
+    let kind = key.split(':').nth(1).unwrap_or("");
+    let (msg, failed, gone) = match load {
+        Some(Load::Failed(e)) if e == "profile" => (l.t("PROFILES ARE NOT IN SPOTSEEK YET. PASTE THE LINK OF ONE OF THEIR PLAYLISTS.", "LOS PERFILES TODAVÍA NO ESTÁN EN SPOTSEEK. PEGÁ EL LINK DE UNA DE SUS PLAYLISTS.").to_string(), false, true),
+        Some(Load::Failed(e)) if e == "link" => (
+            l.t("SPOTSEEK CANNOT OPEN THIS KIND OF LINK. IT OPENS PLAYLISTS, ALBUMS, ARTISTS AND SONGS.", "SPOTSEEK NO PUEDE ABRIR ESTE TIPO DE LINK. ABRE PLAYLISTS, ÁLBUMES, ARTISTAS Y CANCIONES.").to_string(),
+            false,
+            true,
+        ),
+        Some(Load::Failed(e)) if e == "not_found" => (
+            match kind {
+                "playlist" => l.t("THIS PLAYLIST IS PRIVATE, OR IT DOES NOT EXIST. SPOTSEEK SEES ONLY PUBLIC PLAYLISTS.", "ESTA PLAYLIST ES PRIVADA O NO EXISTE. SPOTSEEK SOLO VE PLAYLISTS PÚBLICAS."),
+                "album" => l.t("SPOTIFY DOES NOT HAVE THIS ALBUM: IT WAS REMOVED, OR THE LINK IS WRONG.", "SPOTIFY NO TIENE ESTE ÁLBUM: LO SACARON O EL LINK ESTÁ MAL."),
+                "artist" => l.t("SPOTIFY DOES NOT HAVE THIS ARTIST: THE LINK IS WRONG, OR THE ARTIST IS GONE.", "SPOTIFY NO TIENE ESTE ARTISTA: EL LINK ESTÁ MAL O YA NO ESTÁ."),
+                "track" => l.t("SPOTIFY DOES NOT HAVE THIS SONG: IT WAS REMOVED, OR THE LINK IS WRONG.", "SPOTIFY NO TIENE ESTA CANCIÓN: LA SACARON O EL LINK ESTÁ MAL."),
+                _ => l.t("SPOTIFY DOES NOT HAVE THIS PAGE.", "SPOTIFY NO TIENE ESTA PÁGINA."),
+            }
+            .to_string(),
+            false,
+            true,
+        ),
+        Some(Load::Failed(e)) => (format!("{} {}", l.t("SPOTIFY DID NOT ANSWER:", "SPOTIFY NO RESPONDIÓ:"), e.to_uppercase()), true, false),
+        _ => (l.t("LOADING…", "CARGANDO…").to_string(), false, false),
     };
     let mut r = col().key(format!("ex-state-{key}")).w_full().px(pad).gap(14.0)
-        .child(text(msg).font(mono(13.0, 600.0)).color(if failed { red() } else { muted() }).wrap().w_full());
+        .child(text(msg).font(mono(if gone { 15.0 } else { 13.0 }, if gone { 700.0 } else { 600.0 })).color(if failed { red() } else if gone { ink() } else { muted() }).wrap().w_full());
+    if gone {
+        let mut buttons = row().gaps(10.0, 10.0).flex_wrap();
+        if s.explore.stack.len() > 1 {
+            buttons = buttons.child(button("ex-gone-back", l.t("← BACK", "← VOLVER"), true).on_press(|s: &mut State| {
+                s.explore.back();
+            }));
+        }
+        // The same link in Spotify: there a signed-in person can see their own private playlist.
+        let link = key.strip_prefix("link:").map(str::to_string).or_else(|| crate::explore::web_link(key));
+        if let Some(link) = link.filter(|x| x.starts_with("http")) {
+            buttons = buttons.child(button("ex-gone-spotify", l.t("OPEN IN SPOTIFY ↗", "ABRIR EN SPOTIFY ↗"), false).on_press_tx(move |_: &mut State, tx: &mut Tx| {
+                let _ = tx.open_url(&link);
+            }));
+        }
+        r = r.child(buttons);
+    }
     if failed {
         let k = key.to_string();
         r = r.child(row().child(button("ex-retry", l.t("TRY AGAIN", "PROBAR DE NUEVO"), false).on_press(move |s: &mut State| {

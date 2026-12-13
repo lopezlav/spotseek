@@ -588,6 +588,10 @@ impl Client {
             if status != 200 {
                 return Err(anyhow!("Spotify returned HTTP {status} for {op}"));
             }
+            // `SPOTSEEK_EXPLORE_DEBUG=1`: the start of each raw answer goes to stderr.
+            if std::env::var_os("SPOTSEEK_EXPLORE_DEBUG").is_some() {
+                eprintln!("{op}: {}", text.chars().take(700).collect::<String>());
+            }
             let v: Value = serde_json::from_str(&text).context("bad answer from Spotify")?;
             if at(&v, "data").is_none() {
                 let msg = st(&v, "errors.0.message");
@@ -622,13 +626,13 @@ impl Client {
     pub async fn open(&self, uri: &str) -> Result<Page> {
         let kind = uri.split(':').nth(1).unwrap_or("");
         match kind {
-            "artist" => Ok(artist_page(&self.query("queryArtistOverview", json!({"uri": uri, "locale": "", "includePrerelease": true})).await?)),
-            "album" => Ok(album_page(&self.query("getAlbum", json!({"uri": uri, "locale": "", "offset": 0, "limit": 300})).await?)),
+            "artist" => Ok(artist_page(&found(self.query("queryArtistOverview", json!({"uri": uri, "locale": "", "includePrerelease": true})).await?, "artistUnion")?)),
+            "album" => Ok(album_page(&found(self.query("getAlbum", json!({"uri": uri, "locale": "", "offset": 0, "limit": 300})).await?, "albumUnion")?)),
             "playlist" => {
                 let mut page = Page::default();
                 let mut offset = 0;
                 loop {
-                    let v = self.query("fetchPlaylist", json!({"uri": uri, "offset": offset, "limit": 100, "enableWatchFeedEntrypoint": false})).await?;
+                    let v = found(self.query("fetchPlaylist", json!({"uri": uri, "offset": offset, "limit": 100, "enableWatchFeedEntrypoint": false})).await?, "playlistV2")?;
                     let part = playlist_page(&v);
                     let total = num(&v, "data.playlistV2.content.totalCount") as usize;
                     let got = arr(&v, "data.playlistV2.content.items").len();
@@ -656,7 +660,7 @@ impl Client {
             }
             "track" => {
                 // A track opens its album: there the track is in its place.
-                let v = self.query("getTrack", json!({"uri": uri})).await?;
+                let v = found(self.query("getTrack", json!({"uri": uri})).await?, "trackUnion")?;
                 let album = st(&v, "data.trackUnion.albumOfTrack.uri");
                 if album.is_empty() {
                     return Err(anyhow!("Spotify did not say the album of this track"));
@@ -829,6 +833,15 @@ async fn answer(c: &Client, r: &Request) -> Value {
     }
 }
 
+/// Spotify answers `NotFound` for a thing that does not exist, and for a private playlist (it
+/// does not say which). The error is the word `not_found`: the window says it in its language.
+fn found(v: Value, root: &str) -> Result<Value> {
+    if st(&v, &format!("data.{root}.__typename")) == "NotFound" || at(&v, &format!("data.{root}")).is_none_or(Value::is_null) {
+        return Err(anyhow!("not_found"));
+    }
+    Ok(v)
+}
+
 pub async fn serve(cache: PathBuf, lang: String) -> i32 {
     use std::io::{BufRead, Write};
     let client = Arc::new(Client::new(cache, &lang));
@@ -871,6 +884,16 @@ mod tests {
     fn fixture(name: &str) -> Value {
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/explore").join(format!("{name}.json"));
         serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_private_or_missing_page_is_not_an_empty_page() {
+        let gone = json!({"data": {"playlistV2": {"__typename": "NotFound", "message": "Object with uri 'spotify:playlist:x' not found"}}});
+        assert_eq!(found(gone, "playlistV2").unwrap_err().to_string(), "not_found");
+        assert_eq!(found(json!({"data": {"albumUnion": null}}), "albumUnion").unwrap_err().to_string(), "not_found");
+        assert!(found(fixture("album"), "albumUnion").is_ok());
+        assert!(found(fixture("playlist"), "playlistV2").is_ok());
+        assert!(found(fixture("artist"), "artistUnion").is_ok());
     }
 
     #[test]
