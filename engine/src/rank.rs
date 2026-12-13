@@ -71,11 +71,15 @@ pub fn queries(t: &Track) -> Vec<String> {
     q
 }
 
-/// Words that make a different version, when the wanted title does not have them.
+/// Words that make a different version, when the wanted title does not have them. "mix" alone
+/// counts too ("DJ X Mix"); "Original Mix" is the song itself and is taken out first.
 const VERSION_WORDS: &[&str] = &[
-    "remix", "live", "karaoke", "instrumental", "acapella", "a cappella", "cover", "sped up", "slowed", "nightcore", "8d", "mashup", "bootleg",
-    "extended", "club mix", "dub mix", "edit", "reprise", "demo", "acoustic", "unplugged", "version", "vip", "rework", "flip", "chopped",
+    "remix", "remixes", "live", "karaoke", "instrumental", "acapella", "a cappella", "cover", "sped up", "slowed", "nightcore", "8d", "mashup", "mashups",
+    "bootleg", "bootlegs", "extended", "mix", "edit", "reprise", "demo", "acoustic", "unplugged", "version", "vip", "rework", "flip", "chopped",
 ];
+/// The same for the folders of the file ("Top DJs Remixes/DJ X"): a smaller sign, because the
+/// deluxe album of the song can have "Remixes" in its name.
+const VERSION_FOLDERS: &[&str] = &["remix", "remixes", "remixed", "mashup", "mashups", "bootleg", "bootlegs", "karaoke", "edits"];
 
 const LOSSLESS: &[&str] = &["flac", "wav", "aif", "aiff", "ape", "wv", "alac"];
 const LOSSY: &[&str] = &["mp3", "m4a", "aac", "ogg", "opus", "wma"];
@@ -153,10 +157,14 @@ pub fn fit(t: &Track, f: &SharedFile) -> u32 {
         _ => s += 10.0,
     }
     // Another version of the song.
-    for w in VERSION_WORDS {
-        if has_words(&name, w) && !has_words(&full_title, w) {
-            s -= 35.0;
-            break;
+    let plain = format!(" {name} ").replace(" original mix ", " ");
+    let plain = plain.trim();
+    if VERSION_WORDS.iter().any(|w| has_words(plain, w) && !has_words(&full_title, w)) {
+        s -= 35.0;
+    } else {
+        let folders = norm(&f.filename[..f.filename.len() - f.filename.rsplit(['\\', '/']).next().unwrap_or("").len()]);
+        if VERSION_FOLDERS.iter().any(|w| has_words(&folders, w)) && !["remix", "mix", "mashup", "bootleg", "edit", "karaoke"].iter().any(|w| has_words(&full_title, w)) {
+            s -= 25.0;
         }
     }
     s.clamp(0.0, cap) as u32
@@ -399,6 +407,15 @@ mod tests {
         // A remix that is wanted is not a penalty.
         let tr = track("Daft Punk", "One More Time (Remix)", 321);
         assert!(fit(&tr, &remix) >= 90);
+        // "Original Mix" is the song itself; a DJ's mix is not, and a folder of remixes is a sign.
+        let original = file(r"music\Daft Punk\01 - One More Time (Original Mix).mp3", 12_000_000, Some(320), Some(321));
+        let dj_mix = file(r"Top Djs Remixes (Mayo 2021)\DJ X\DAFT PUNK - ONE MORE TIME - DJ X MIX.mp3", 12_000_000, Some(320), Some(319));
+        let in_remixes = file(r"Top Djs Remixes\Daft Punk - One More Time.mp3", 12_000_000, Some(320), Some(320));
+        assert!(fit(&t, &original) >= 95, "{}", fit(&t, &original));
+        assert!(fit(&t, &dj_mix) < 75, "{}", fit(&t, &dj_mix));
+        assert!(fit(&t, &in_remixes) < fit(&t, &good) && fit(&t, &in_remixes) >= 50);
+        let mix = track("Daft Punk", "One More Time - Extended Mix", 321);
+        assert!(fit(&mix, &file(r"a\Daft Punk - One More Time (Extended Mix).mp3", 1, Some(320), Some(321))) >= 90);
     }
 
     #[test]
