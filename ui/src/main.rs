@@ -63,7 +63,7 @@ fn on_key(s: &mut State, ev: &KeyEvent, _: &mut Tx) -> bool {
         Key::Enter if s.login_open => s.sign_in(),
         Key::Escape if s.hover_started.is_some() => s.stop_hover(),
         Key::Escape if s.open.is_some() => s.open = None,
-        Key::Escape if s.phase == Phase::Idle && s.explore.open => {
+        Key::Escape if s.in_explore() => {
             if !s.explore.back() {
                 s.set_tab(false);
             }
@@ -76,7 +76,7 @@ fn on_key(s: &mut State, ev: &KeyEvent, _: &mut Tx) -> bool {
             }
         }
         // Space plays and pauses Explore's player (not while typing in the search field).
-        Key::Text(t) if t == " " && s.phase == Phase::Idle && s.explore.open && !s.explore.query.focused && !s.settings_open && !s.login_open => {
+        Key::Text(t) if t == " " && s.in_explore() && !s.explore.query.focused && !s.settings_open && !s.login_open => {
             let Some(path) = s.explore.song().map(|x| x.path.clone()) else { return false };
             s.explore_toggle(&path);
         }
@@ -530,6 +530,66 @@ fn scene_explore_player(s: &mut State) {
     s.media.fake_status(media::Status { path: "demo://ram-2".into(), playing: true, pos: 118.0, dur: 322.0, ..Default::default() });
 }
 
+/// An album downloads while Explore stays: the bar, a song at 64 %, one that is searched for,
+/// one that was not found, the ones that wait, and two more items in the queue.
+fn scene_explore_downloading(s: &mut State) {
+    scene_explore_album(s);
+    s.explore.highlight.clear();
+    let page = explore_page("album");
+    s.phase = Phase::Running;
+    s.stage = "soulseek".into();
+    s.name = page.title.clone();
+    s.kind = "album".into();
+    s.dl_uri = page.uri.clone();
+    s.dl_queue = ["spotify:album:x".to_string(), "spotify:track:y".to_string()].into();
+    s.speed = 2_400_000.0;
+    let had = ["0dEIca2nhcxDUV8C5QkPYb", "3ctALmweZBapfBdFiIVpji", "7Bxv0WL7UC6WwQpk9TzdMJ"];
+    s.tracks = page.tracks.iter().map(|t| {
+        let id = t.uri.rsplit(':').next().unwrap_or("").to_string();
+        let mut x = model::Track { id: id.clone(), duration: t.secs, ..model::Track::new(&t.subtitle, &t.title) };
+        if had.contains(&id.as_str()) {
+            x.state = TState::Skipped;
+        } else {
+            x.in_run = true;
+        }
+        x
+    }).collect();
+    let mut free = s.tracks.iter().enumerate().filter(|(_, t)| t.in_run).map(|(i, _)| i).collect::<Vec<_>>().into_iter();
+    if let Some(i) = free.next() {
+        s.tracks[i].state = TState::Done;
+        s.tracks[i].path = "demo://ram-new".into();
+    }
+    if let Some(i) = free.next() {
+        s.tracks[i].state = TState::Downloading;
+        s.tracks[i].bytes = 62;
+        s.tracks[i].total = 100;
+    }
+    if let Some(i) = free.next() {
+        s.tracks[i].state = TState::Searching;
+    }
+    if let Some(i) = free.next() {
+        s.tracks[i].state = TState::Missing;
+        s.tracks[i].in_run = false;
+    }
+}
+
+/// The same when it has ended.
+fn scene_explore_downloaded(s: &mut State) {
+    scene_explore_downloading(s);
+    s.dl_queue.clear();
+    for t in &mut s.tracks {
+        if t.in_run {
+            t.in_run = false;
+            if t.state != TState::Done {
+                t.state = TState::Done;
+                t.path = "demo://ram-x".into();
+            }
+        }
+    }
+    s.phase = Phase::Done;
+    s.stage = "done".into();
+}
+
 fn scene_explore_playlist(s: &mut State) {
     explore_scene(s, "spotify:playlist:37i9dQZF1DX8tZsk68tuDw", "playlist");
 }
@@ -584,6 +644,8 @@ fn main() {
             ("explore-youtube-only", scene_explore_youtube_only),
             ("explore-youtube-off", scene_explore_youtube_off),
             ("explore-private", scene_explore_private),
+            ("explore-downloading", scene_explore_downloading),
+            ("explore-downloaded", scene_explore_downloaded),
             ("explore-artist", scene_explore_artist),
             ("explore-album", scene_explore_album),
             ("explore-playlist", scene_explore_playlist),
@@ -621,6 +683,13 @@ fn main() {
                 s.explore.search();
             } else if k.starts_with("spotify:") {
                 s.explore.open_item(&k, "");
+            }
+            // SPOTSEEK_EXPLORE_DOWNLOAD=uri,uri: presses DOWNLOAD on these items (a test of
+            // the download that stays in Explore, with no mouse).
+            if let Ok(list) = std::env::var("SPOTSEEK_EXPLORE_DOWNLOAD") {
+                for uri in list.split(',').map(str::trim).filter(|u| !u.is_empty()) {
+                    s.explore_download(uri);
+                }
             }
         }
         s

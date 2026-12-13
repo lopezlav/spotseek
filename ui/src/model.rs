@@ -307,6 +307,29 @@ pub struct State {
     pub explore: Explore,
     /// What is already downloaded, for Explore's marks (read again each time Explore opens).
     pub have: Arc<Mutex<Option<Library>>>,
+    /// The Explore item (its uri) of the current session, when Explore started it. Such a
+    /// session stays in Explore: its progress shows there, and it asks no question.
+    pub dl_uri: String,
+    /// Explore items that wait for the current session to end (one Soulseek login: one
+    /// session at a time).
+    pub dl_queue: std::collections::VecDeque<String>,
+}
+
+/// What Explore shows for a song, an album or a playlist that a download touches.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Dl {
+    /// Nothing: the usual DOWNLOAD button.
+    None,
+    /// It waits: in the queue, or in the session before its turn.
+    Queued,
+    /// It is searched for, with no number yet.
+    Searching,
+    /// It downloads: 0 to 1.
+    Loading(f32),
+    /// Soulseek and YouTube do not have it.
+    Missing,
+    /// An album or a playlist: (songs with nothing more to do, songs).
+    Job(usize, usize),
 }
 
 impl State {
@@ -388,12 +411,14 @@ impl State {
             media,
             explore,
             have: Arc::default(),
+            dl_uri: String::new(),
+            dl_queue: Default::default(),
         }
     }
 
     /// Cmd-V with no field focused: the text becomes the link.
     pub fn paste(&mut self, text: &str) {
-        if self.phase == Phase::Idle && self.explore.open && !self.settings_open {
+        if self.in_explore() && !self.settings_open {
             // In Explore a pasted link opens its page; any other text is a search. A YouTube
             // link has no page: it downloads.
             if let Some(id) = crate::explore::youtube_id(text) {
@@ -450,15 +475,106 @@ impl State {
         self.explore.set_youtube(on);
     }
 
-    /// Explore's DOWNLOAD: the item's link goes to the paste screen and starts.
+    /// Explore is on the screen. It stays there while a session runs.
+    pub fn in_explore(&self) -> bool {
+        self.explore.open && !self.show_history
+    }
+
+    /// Explore's DOWNLOAD (a song, an album, a playlist): the session starts and Explore stays
+    /// on the screen. While another session runs, the item waits in the queue.
     pub fn explore_download(&mut self, uri: &str) {
+        if crate::explore::web_link(uri).is_none() || self.dl_queue.iter().any(|u| u == uri) {
+            return;
+        }
+        if self.phase == Phase::Running {
+            if self.dl_uri != uri {
+                self.dl_queue.push_back(uri.to_string());
+            }
+            return;
+        }
+        self.explore_begin(uri);
+    }
+
+    fn explore_begin(&mut self, uri: &str) {
         let Some(link) = crate::explore::web_link(uri) else { return };
+        self.link = TextEdit::new(&link);
+        self.start();
+        if self.phase == Phase::Running {
+            self.dl_uri = uri.to_string();
+        }
+    }
+
+    /// STOP in Explore's download bar: the session stops (the finished songs are kept) and
+    /// nothing more starts.
+    pub fn explore_stop(&mut self) {
+        self.dl_queue.clear();
+        self.stop();
+    }
+
+    /// × in Explore's download bar, when the session has ended: the bar goes away. After a
+    /// failure, the items that still wait go on.
+    pub fn explore_dismiss(&mut self) {
         if self.phase == Phase::Running {
             return;
         }
-        self.link = TextEdit::new(&link);
-        self.explore.hide();
-        self.start();
+        self.run_id += 1;
+        self.reset_run();
+        self.phase = Phase::Idle;
+        self.link.replace_text("");
+        self.explore_next();
+    }
+
+    /// The next item of the queue starts.
+    fn explore_next(&mut self) {
+        if self.phase != Phase::Running
+            && let Some(next) = self.dl_queue.pop_front()
+        {
+            self.explore_begin(&next);
+        }
+    }
+
+    /// The session waits for the person: a file to pick, a sign-in problem, a question.
+    pub fn needs_you(&self) -> bool {
+        self.phase == Phase::Running && !self.stopping && (self.login_problem || (self.choosing() > 0 && !self.downloading()) || (self.asking() > 0 && !self.tracks.iter().any(|t| t.in_run)))
+    }
+
+    /// What a download does with this Explore item now. `page` is the album or playlist whose
+    /// list the song is in (its songs wait with it).
+    pub fn dl_state(&self, uri: &str, page: &str) -> Dl {
+        let waits = |u: &str| !u.is_empty() && self.dl_queue.iter().any(|q| q == u);
+        if self.phase != Phase::Idle && !self.dl_uri.is_empty() {
+            let id = uri.rsplit(':').next().unwrap_or("");
+            if uri.contains(":track:") || uri.contains(":video:") {
+                if let Some(t) = self.tracks.iter().find(|t| !t.id.is_empty() && t.id == id) {
+                    return match t.state {
+                        TState::Pending | TState::Queued if self.phase == Phase::Running => Dl::Queued,
+                        TState::Searching | TState::Failed | TState::YtSearch if self.phase == Phase::Running => Dl::Searching,
+                        TState::Downloading | TState::YtDownload if self.phase == Phase::Running => Dl::Loading(t.progress()),
+                        // The file is there, and the mp3 is made next.
+                        TState::Done if t.path.is_empty() && self.phase == Phase::Running => Dl::Loading(1.0),
+                        TState::Missing => Dl::Missing,
+                        _ => Dl::None,
+                    };
+                }
+                // The list of the session has not come yet.
+                if self.phase == Phase::Running && self.tracks.is_empty() && (self.dl_uri == uri || (!page.is_empty() && self.dl_uri == page)) {
+                    return Dl::Queued;
+                }
+            } else if self.dl_uri == uri && self.phase == Phase::Running {
+                let n = self.tracks.len();
+                return Dl::Job(self.finished(), n);
+            }
+        }
+        if waits(uri) || waits(page) { Dl::Queued } else { Dl::None }
+    }
+
+    /// The mp3 of an Explore song that the current session has just made.
+    pub fn just_downloaded(&self, uri: &str) -> Option<String> {
+        if self.dl_uri.is_empty() {
+            return None;
+        }
+        let id = uri.rsplit(':').next().filter(|x| !x.is_empty())?;
+        self.tracks.iter().find(|t| t.id == id && t.state == TState::Done && !t.path.is_empty()).map(|t| t.path.clone())
     }
 
     /// The PASTE and EXPLORE tabs.
@@ -543,6 +659,9 @@ impl State {
     /// The file of an Explore result. A YouTube video (an upload, a music video) counts only
     /// when that video was downloaded: a song with the same names can be another version.
     pub fn have_item(&self, t: &crate::explore::Item) -> Option<String> {
+        if let Some(p) = self.just_downloaded(&t.uri) {
+            return Some(p);
+        }
         if t.note.is_empty() {
             return self.have_track(&t.uri, &t.subtitle, &t.title);
         }
@@ -632,6 +751,8 @@ impl State {
     /// STOP: the downloads end, and the finished tracks are still converted and kept. A second
     /// STOP while that runs stops at once.
     pub fn stop(&mut self) {
+        // What waits in Explore's queue does not start after a stop.
+        self.dl_queue.clear();
         if !self.demo && !self.stopping {
             // Unanswered questions are skipped, and nothing more is queued.
             for t in &mut self.tracks {
@@ -655,6 +776,8 @@ impl State {
 
     /// Stops at once: the files so far stay in the work folder.
     pub fn stop_now(&mut self) {
+        self.dl_queue.clear();
+        self.dl_uri.clear();
         self.stopping = false;
         self.demo_t0 = None;
         if let Some(mut r) = self.run.take() {
@@ -670,6 +793,7 @@ impl State {
 
     /// Back to the paste screen for a new link.
     pub fn new_link(&mut self) {
+        self.dl_queue.clear();
         self.demo_t0 = None;
         if let Some(mut r) = self.run.take() {
             r.stop();
@@ -686,6 +810,7 @@ impl State {
     }
 
     fn reset_run(&mut self) {
+        self.dl_uri.clear();
         self.stage.clear();
         self.name.clear();
         self.kind.clear();
@@ -857,12 +982,23 @@ impl State {
                 .map(|t| Track { album: t.album.clone(), id: t.id.clone(), duration: t.duration, ..Track::new(&t.artist, &t.title) })
                 .collect();
             let lib = self.library_now();
+            // A session from Explore asks nothing. One song that was asked for downloads; in
+            // an album or a playlist, the songs that Explore shows as downloaded (the same id,
+            // or the same artist and whole title) are left out.
+            let explore = !self.dl_uri.is_empty();
+            let one = explore && self.tracks.len() == 1;
             let mut only = Vec::new();
             for (i, t) in self.tracks.iter_mut().enumerate() {
-                match lib.as_ref().and_then(|l| l.find(&t.id, &t.artist, &t.title)) {
+                let had = match &lib {
+                    Some(_) if one => None,
+                    Some(l) if explore => l.find_exact(&t.id, &t.artist, &t.title),
+                    Some(l) => l.find(&t.id, &t.artist, &t.title),
+                    None => None,
+                };
+                match had {
                     Some(p) => {
                         t.have = p.to_string();
-                        t.state = TState::Have;
+                        t.state = if explore { TState::Skipped } else { TState::Have };
                     }
                     None => only.push(i),
                 }
@@ -995,6 +1131,16 @@ impl State {
             }
         }
         self.save_session();
+        if !self.dl_uri.is_empty() {
+            // Explore's marks: the new files now, then the folder again (on a thread).
+            if let Some(lib) = self.have.lock().unwrap().as_mut() {
+                for t in self.tracks.iter().filter(|t| t.state == TState::Done && !t.path.is_empty()) {
+                    lib.add(&t.id, &t.artist, &t.title, &t.path);
+                }
+            }
+            self.scan_have();
+            self.explore_next();
+        }
     }
 
     fn save_session(&mut self) {
@@ -1616,7 +1762,7 @@ impl State {
 
     fn headline_en(&self) -> [f32; 4] {
         match self.phase {
-            Phase::Idle if self.explore.open && !self.show_history => [gfx::W_EXPLORE, 0.0, 0.0, 0.0],
+            _ if self.in_explore() => [gfx::W_EXPLORE, 0.0, 0.0, 0.0],
             Phase::Idle => {
                 let has_text = !self.link.text.trim().is_empty();
                 let ok = self.link_url().is_some();
@@ -1899,6 +2045,79 @@ mod tests {
         assert!(s.have_item(&yt("lXc8EHmFXOM", "Glue", "")).is_some(), "the song of the release is the Spotify song");
         assert!(s.have_item(&yt("upload00002", "Glue", "video")).is_none(), "an upload with the same names can be another version");
         assert!(s.have_item(&yt("upload00001", "Something else", "video")).is_some(), "the video that was downloaded");
+    }
+
+    /// DOWNLOAD in Explore: Explore stays, the songs show their state, nothing is asked, and
+    /// a second item waits for the first.
+    #[test]
+    fn a_download_from_explore_stays_there_and_the_next_one_waits() {
+        let ev = |line: &str| backend::parse(line).unwrap();
+        let mut s = State::new(None);
+        s.set_tab(true);
+        *s.have.lock().unwrap() = Some(Library::default());
+        *s.library.lock().unwrap() = Some(Library::with_ids(&[("id2", "/music/B - Two.mp3")]));
+        s.explore_download("spotify:album:4m2880jivSbbyEGAKfITCa");
+        assert!(s.phase == Phase::Running && s.in_explore() && s.dl_uri == "spotify:album:4m2880jivSbbyEGAKfITCa");
+        s.explore_download("spotify:track:0dEIca2nhcxDUV8C5QkPYb");
+        s.explore_download("spotify:track:0dEIca2nhcxDUV8C5QkPYb");
+        s.explore_download("spotify:album:4m2880jivSbbyEGAKfITCa");
+        assert_eq!(s.dl_queue.len(), 1, "an item waits once, and the one that runs does not wait");
+        // Before the list comes, the songs of that album wait, and so does the queued song.
+        assert_eq!(s.dl_state("spotify:track:id1", "spotify:album:4m2880jivSbbyEGAKfITCa"), Dl::Queued);
+        assert_eq!(s.dl_state("spotify:track:0dEIca2nhcxDUV8C5QkPYb", ""), Dl::Queued);
+        assert_eq!(s.dl_state("spotify:track:id1", "spotify:album:1DFixLWuPkv3KT3TnV35m3"), Dl::None);
+        assert_eq!(s.dl_state("spotify:album:4m2880jivSbbyEGAKfITCa", ""), Dl::Job(0, 0));
+        s.apply(ev(r#"{"ev":"collection","name":"Album","kind":"album","artist":"A","tracks":[{"artist":"A","title":"One","duration":200,"id":"id1"},{"artist":"B","title":"Two","duration":200,"id":"id2"},{"artist":"C","title":"Three","duration":200,"id":"id3"}]}"#));
+        // The song that is there already is left out, with no question.
+        assert_eq!(s.tracks[1].state, TState::Skipped);
+        assert!(s.asking() == 0 && !s.needs_you());
+        s.apply(ev(r#"{"ev":"track","i":0,"state":"searching"}"#));
+        assert_eq!(s.dl_state("spotify:track:id1", ""), Dl::Searching);
+        s.apply(ev(r#"{"ev":"track","i":0,"state":"downloading","peer":"p","source":"soulseek","total":1000,"path":"/w/0.mp3","format":"mp3","cand":0}"#));
+        s.apply(ev(r#"{"ev":"bytes","i":0,"bytes":500,"total":1000}"#));
+        assert!(matches!(s.dl_state("spotify:track:id1", ""), Dl::Loading(f) if f > 0.5 && f < 0.6));
+        assert_eq!(s.dl_state("spotify:album:4m2880jivSbbyEGAKfITCa", ""), Dl::Job(1, 3));
+        s.apply(ev(r#"{"ev":"track","i":0,"state":"done","peer":"p","source":"soulseek","total":1000,"cand":0}"#));
+        assert_eq!(s.dl_state("spotify:track:id1", ""), Dl::Loading(1.0), "the mp3 is made next");
+        s.apply(ev(r#"{"ev":"file","i":0,"bitrate":320,"path":"/music/A - One.mp3"}"#));
+        let item = crate::explore::Item { kind: "track".into(), uri: "spotify:track:id1".into(), title: "One".into(), subtitle: "A".into(), ..Default::default() };
+        assert_eq!(s.have_item(&item).as_deref(), Some("/music/A - One.mp3"), "the row plays as soon as the file is there");
+        s.apply(ev(r#"{"ev":"track","i":2,"state":"missing"}"#));
+        assert_eq!(s.dl_state("spotify:track:id3", ""), Dl::Missing);
+        // The end: the next item starts, Explore is still there, and the new file is marked.
+        s.apply(ev(r#"{"ev":"result","name":"Album","count":3,"files":1,"dir":"/music"}"#));
+        assert!(s.phase == Phase::Running && s.in_explore());
+        assert!(s.dl_uri == "spotify:track:0dEIca2nhcxDUV8C5QkPYb" && s.dl_queue.is_empty() && s.tracks.is_empty());
+        assert_eq!(s.have_item(&item).as_deref(), Some("/music/A - One.mp3"));
+        // One song that was asked for downloads, also when a file with its names is there.
+        *s.library.lock().unwrap() = Some(Library::with_ids(&[("0dEIca2nhcxDUV8C5QkPYb", "/music/X - Other.mp3")]));
+        s.apply(ev(r#"{"ev":"collection","name":"Other","kind":"track","artist":"X","tracks":[{"artist":"X","title":"Other","duration":200,"id":"0dEIca2nhcxDUV8C5QkPYb"}]}"#));
+        assert_eq!(s.tracks[0].state, TState::Pending);
+        // STOP: nothing more starts, and the bar can be closed.
+        s.explore_download("spotify:track:3ctALmweZBapfBdFiIVpji");
+        s.explore_stop();
+        assert!(s.dl_queue.is_empty() && s.phase == Phase::Done && s.in_explore());
+        s.explore_dismiss();
+        assert!(s.phase == Phase::Idle && s.dl_uri.is_empty());
+    }
+
+    /// With "pick the file myself" on, a session from Explore waits for the pick: the bar says
+    /// so (it does not wait in silence), and the download screen is one press away.
+    #[test]
+    fn a_manual_pick_in_explore_asks_for_the_person() {
+        let ev = |line: &str| backend::parse(line).unwrap();
+        let mut s = State::new(None);
+        s.set_tab(true);
+        s.explore_download("spotify:track:7Bxv0WL7UC6WwQpk9TzdMJ");
+        s.apply(ev(r#"{"ev":"collection","name":"One","kind":"track","artist":"A","manual":true,"tracks":[{"artist":"A","title":"One","duration":200,"id":"id1"}]}"#));
+        s.apply(ev(r#"{"ev":"track","i":0,"state":"searching"}"#));
+        assert!(!s.needs_you());
+        s.apply(ev(r#"{"ev":"candidates","i":0,"cands":[{"id":0,"user":"u","file":"A - One.mp3","folder":"m","ext":"mp3","size":7377045,"bitrate":320,"duration":200,"free":true,"speed":2530058,"queue":0,"fit":100,"score":177.3,"eta":2}]}"#));
+        assert!(s.needs_you());
+        s.set_tab(false);
+        assert!(!s.in_explore() && s.phase == Phase::Running, "the PASTE tab shows the download screen of the same session");
+        s.set_tab(true);
+        assert!(s.in_explore() && s.phase == Phase::Running && s.dl_uri == "spotify:track:7Bxv0WL7UC6WwQpk9TzdMJ");
     }
 
     /// A real run of the engine for a YouTube link (Explore's DOWNLOAD of a YouTube result).

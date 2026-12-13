@@ -121,7 +121,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let size = cx.layout_size("root").unwrap_or([1100.0, 760.0]);
     let body = match s.phase {
         Phase::Idle if s.show_history => history_screen(s, size),
-        Phase::Idle if s.explore.open => explore_view::explore(s, size),
+        // Explore stays on the screen while a session runs: its progress shows there.
+        _ if s.in_explore() => explore_view::explore(s, size),
         Phase::Idle => idle(s, size),
         Phase::Running | Phase::Failed => working(s, size),
         Phase::Done => poster(s, size),
@@ -364,7 +365,7 @@ fn fmt_size(b: u64) -> String {
     if b >= 1_000_000 { format!("{:.1} MB", b as f64 / 1_000_000.0) } else { format!("{:.0} KB", b as f64 / 1000.0) }
 }
 
-fn status(s: &State) -> &'static str {
+pub(super) fn status(s: &State) -> &'static str {
     let l = s.lang;
     if s.phase == Phase::Failed {
         return l.t("FAILED", "FALLÓ");
@@ -507,6 +508,12 @@ fn working(s: &State, size: [f32; 2]) -> El {
             (Phase::Running, false) => l.t("STOP", "FRENAR"),
             _ => l.t("BACK", "VOLVER"),
         }).font(mono(13.0, 600.0)).color(ink()));
+    // A session that Explore started: the way back to Explore (the session goes on).
+    let stop = if s.dl_uri.is_empty() {
+        stop
+    } else {
+        row().gap(18.0).center_y().child(link_text("to-explore", l.t("← EXPLORE", "← EXPLORAR")).on_press(|s: &mut State| s.set_tab(true))).child(stop)
+    };
     let footer = if v {
         // Lines: what plays (when something does), the newest note, then the buttons.
         let mut f = col().key("footer").w_full().px(edge).py(8.0).gap(8.0);
@@ -1650,7 +1657,9 @@ fn poster(s: &State, size: [f32; 2]) -> El {
     }
     let top = row().key("poster-top").w_full().h(54.0).px(edge).gap(12.0).center_y().justify_between()
         .child(text(format!("{} {}", l.t("DONE.", "LISTO."), s.name.to_uppercase())).font(mono(15.0, 600.0)).color(ink()).truncate().shrink().min_w(0.0))
-        .child(link_text("new-link", l.t("NEW DOWNLOAD →", "NUEVA DESCARGA →")).on_press(|s: &mut State| s.new_link()));
+        .child(row().gap(22.0).center_y()
+            .child(if s.dl_uri.is_empty() { el().key("to-explore") } else { link_text("to-explore", l.t("← EXPLORE", "← EXPLORAR")).on_press(|s: &mut State| s.set_tab(true)) })
+            .child(link_text("new-link", l.t("NEW DOWNLOAD →", "NUEVA DESCARGA →")).on_press(|s: &mut State| s.new_link())));
     let folder = button("open-folder", l.t("OPEN FOLDER →", "ABRIR CARPETA →"), true).on_press(|s: &mut State| open_folder(if s.out_dir.is_empty() { &s.settings.dir } else { &s.out_dir }));
     let stats = text(stats).key("stats").font(mono(13.0, 600.0)).color(ink());
     let bottom = if v {

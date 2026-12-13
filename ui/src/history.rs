@@ -201,6 +201,22 @@ impl Library {
         self.by_id.get(id).filter(|_| !id.is_empty()).map(String::as_str)
     }
 
+    /// A file that a download has just made (so Explore's marks need no new scan).
+    pub fn add(&mut self, id: &str, artist: &str, title: &str, path: &str) {
+        self.by_key.insert(key(artist, title), path.to_string());
+        self.by_full.insert(full_key(artist, title), path.to_string());
+        if !id.is_empty() {
+            self.by_id.insert(id.to_string(), path.to_string());
+        }
+    }
+
+    /// A deleted file is not in the library any more.
+    pub fn forget(&mut self, path: &str) {
+        self.by_key.retain(|_, p| p != path);
+        self.by_full.retain(|_, p| p != path);
+        self.by_id.retain(|_, p| p != path);
+    }
+
     /// A library with these files (scenes and tests): (Spotify id, path).
     pub fn with_ids(ids: &[(&str, &str)]) -> Library {
         Library { by_id: ids.iter().map(|(i, p)| (i.to_string(), p.to_string())).collect(), ..Default::default() }

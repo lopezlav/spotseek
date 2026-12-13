@@ -1,10 +1,12 @@
 //! The Explore tab: Spotify's home page, genres, search, artists, albums and playlists, in
 //! Spotseek's look. Each list of things is a shelf: one row that scrolls sideways, or all of
-//! it (ALL). Each album, playlist and track has a DOWNLOAD that starts the usual download.
+//! it (ALL). Each album, playlist and track has a DOWNLOAD. The download runs while Explore
+//! stays on the screen: a bar at the bottom shows it, and each song shows its own state.
 
 use super::*;
 use std::sync::Arc;
 
+use crate::model::Dl;
 use crate::explore::{BROWSE, FILTERS, HOME, Item, Load, Page, Section, Song, YOUTUBE, more_on_youtube, yt_key};
 
 /// PASTE | EXPLORE, at the top of the paste screen and of Explore.
@@ -70,7 +72,151 @@ pub(super) fn explore(s: &State, size: [f32; 2]) -> El {
     }
     let body = col().key(format!("ex-body-{cur}")).w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false })
         .child(screen(s, &cur, size));
-    page.child(el().w_full().h(2.0).fill(ink())).child(body).child(player_bar(s, size))
+    page.child(el().w_full().h(2.0).fill(ink())).child(body).child(download_bar(s, size)).child(player_bar(s, size))
+}
+
+/// The download that runs (or has just ended), at the bottom of Explore: what it does, how
+/// far it is, what waits, STOP, and DETAILS for the download screen.
+fn download_bar(s: &State, size: [f32; 2]) -> El {
+    if s.phase == Phase::Idle {
+        return el().key("ex-dl");
+    }
+    let l = s.lang;
+    let pad = ex_pad(size);
+    let tg = tight(size);
+    let n = s.tracks.len();
+    let (got, missing) = (s.count(TState::Done), s.count(TState::Missing));
+    let running = s.phase == Phase::Running;
+    let needs = s.needs_you();
+    let what = match s.phase {
+        Phase::Failed => {
+            let e = if s.error.is_empty() { l.t("Something went wrong.", "Algo salió mal.").to_string() } else { i18n::hint(l, &s.error).map(str::to_string).unwrap_or_else(|| s.error.clone()) };
+            format!("{} {}", l.t("FAILED:", "FALLÓ:"), e.to_uppercase())
+        }
+        Phase::Done if got == 0 && missing == 0 && n > 0 => l.t("✓ ALREADY DOWNLOADED", "✓ YA ESTABA DESCARGADO").to_string(),
+        Phase::Done => {
+            let mut t = match l {
+                Lang::En => format!("✓ DOWNLOADED {got} OF {}", got + missing),
+                Lang::Es => format!("✓ {got} DE {} DESCARGADAS", got + missing),
+            };
+            if missing > 0 {
+                t += &format!(" · {missing} {}", if s.stopped_early { l.t("NOT DOWNLOADED (STOPPED)", "SIN DESCARGAR (FRENADO)") } else { l.t("NOT FOUND", "NO ENCONTRADAS") });
+            }
+            t
+        }
+        _ if s.login_problem => l.t("SOULSEEK SIGN-IN FAILED · SEE DETAILS", "FALLÓ EL INICIO DE SESIÓN EN SOULSEEK · MIRÁ LOS DETALLES").to_string(),
+        _ => status(s).to_string(),
+    };
+    let name = if s.name.is_empty() { String::new() } else { s.name.to_uppercase() };
+    let count = if running && n > 1 { format!("{}/{n}", s.finished()) } else { String::new() };
+    let waits = s.dl_queue.len();
+    let queued = if waits > 0 { format!("+{waits} {}", l.t("QUEUED", "EN COLA")) } else { String::new() };
+    let bad = s.phase == Phase::Failed;
+    let dot = el().size(9.0, 9.0).radius(5.0).fill(if bad || needs { red() } else { ink() });
+    let dot = if running { dot.cycle(BLINK) } else { dot };
+    let details = link_text("ex-dl-details", l.t("DETAILS →", "DETALLES →")).on_press(|s: &mut State| s.set_tab(false));
+    let end = if running {
+        row().key("ex-dl-stop").h(28.0).px(10.0).center().border(2.0, ink()).cursor(Cursor::Pointer).role("button").label(l.t("Stop", "Frenar"))
+            .hover(red())
+            .on_press(|s: &mut State| s.explore_stop())
+            .child(text(if s.stopping { l.t("STOP NOW", "FRENAR YA") } else { l.t("STOP", "FRENAR") }).font(mono(12.0, 700.0)).color(ink()))
+    } else {
+        row().key("ex-dl-close").size(28.0, 28.0).center().cursor(Cursor::Pointer).role("button").label(l.t("Close", "Cerrar"))
+            .hover(red())
+            .on_press(|s: &mut State| s.explore_dismiss())
+            .child(text("×").font(mono(18.0, 600.0)).color(ink()))
+    };
+    let meter = |w: f32| {
+        let f = if running { s.progress().clamp(0.0, 1.0) } else { 1.0 };
+        el().key("ex-dl-meter").size(w, 10.0).border(2.0, ink()).fill(Color::WHITE).label(format!("{:.0} percent", f * 100.0))
+            .child(el().key("ex-dl-fill").absolute(2.0, 2.0).size(((w - 4.0) * f).max(0.0), 6.0).fill(if bad { red() } else { ink() }).motion(Spring::new(0.35, 0.0)))
+    };
+    let head = |w: f32| {
+        let label = if name.is_empty() { what.clone() } else { format!("{what} · {name}") };
+        row().gap(8.0).center_y().child(dot).child(ticker("ex-dl-what", &label, w, 13.0, 700.0, if bad { red() } else { ink() }, false))
+    };
+    let small = |t: String| text(t).font(mono(12.0, 700.0)).color(ink());
+    let bar = if tg {
+        // Two lines: what it does and STOP, then the meter, the numbers and DETAILS.
+        let w = size[0] - 24.0;
+        let details_w = mono_w(l.t("DETAILS →", "DETALLES →"), 14.0);
+        let mut used = details_w + 10.0;
+        let mut second = row().w_full().gap(10.0).center_y();
+        let mut nums = Vec::new();
+        for t in [count, queued] {
+            if !t.is_empty() {
+                used += mono_w(&t, 12.0) + 10.0;
+                nums.push(small(t));
+            }
+        }
+        // The meter is for a session that runs; when it has ended the words say it all.
+        second = second.child(if running { meter((w - used).max(40.0)) } else { el().grow(1.0) });
+        for n in nums {
+            second = second.child(n);
+        }
+        col().w_full().px(12.0).py(8.0).gap(8.0)
+            .child(row().w_full().gap(10.0).center_y().child(head(w - 17.0 - 10.0 - if running { mono_w(l.t("STOP NOW", "FRENAR YA"), 12.0) + 24.0 } else { 28.0 })).child(el().grow(1.0)).child(end))
+            .child(second.child(details))
+    } else {
+        let meter_w = 150.0;
+        let fixed = meter_w + mono_w(&count, 12.0) + mono_w(&queued, 12.0) + mono_w(l.t("DETAILS →", "DETALLES →"), 14.0) + 80.0 + 16.0 * 6.0 + 17.0;
+        let mut r = row().w_full().h(48.0).px(pad).gap(16.0).center_y()
+            .child(head((size[0] - pad * 2.0 - fixed).max(120.0)))
+            .child(el().grow(1.0));
+        if running {
+            r = r.child(meter(meter_w));
+        }
+        if !count.is_empty() {
+            r = r.child(small(count));
+        }
+        if !queued.is_empty() {
+            r = r.child(small(queued));
+        }
+        r.child(details).child(end)
+    };
+    col().key("ex-dl").w_full().fill(if needs { yellow() } else { paper() })
+        .transition(Transition::offset(0.0, 24.0).combined(Transition::opacity()))
+        .child(el().w_full().h(2.0).fill(ink()))
+        .child(bar)
+}
+
+/// The place of the DOWNLOAD button of a song row while a download touches the song.
+fn row_state(key: String, l: Lang, st: Dl, uri: &str) -> Option<El> {
+    let b = row().key(key).size(30.0, 30.0).center();
+    Some(match st {
+        Dl::None | Dl::Job(..) => return None,
+        Dl::Queued => b.border(2.0, ink().alpha(0.3)).role("img").label(l.t("In the queue", "En la cola"))
+            .child(text("…").font(mono(13.0, 700.0)).color(muted())),
+        Dl::Searching => b.border(2.0, ink()).role("img").label(l.t("Searching", "Buscando"))
+            .child(el().size(8.0, 8.0).radius(4.0).fill(ink()).cycle(BLINK)),
+        Dl::Loading(f) => {
+            let f = f.clamp(0.0, 1.0);
+            let h = (26.0 * f).max(1.0);
+            b.border(2.0, ink()).fill(Color::WHITE).role("img").label(format!("{} {:.0}%", l.t("Downloading", "Descargando"), f * 100.0))
+                .child(el().absolute(2.0, 28.0 - h).size(26.0, h).fill(yellow()).motion(Spring::new(0.35, 0.0)))
+                .child(text(format!("{:.0}", f * 100.0)).font(mono(10.0, 700.0)).color(ink()))
+        }
+        Dl::Missing => {
+            let uri = uri.to_string();
+            b.border(2.0, red()).cursor(Cursor::Pointer).role("button").label(l.t("Not found. Try again", "No se encontró. Probar de nuevo"))
+                .hover(yellow())
+                .on_press(move |s: &mut State| s.explore_download(&uri))
+                .child(text("×").font(mono(16.0, 700.0)).color(red()))
+        }
+    })
+}
+
+/// The words of a card's button while a download touches its song, album or playlist.
+fn card_state(l: Lang, st: Dl) -> Option<String> {
+    Some(match st {
+        Dl::None => return None,
+        Dl::Queued => l.t("IN THE QUEUE", "EN LA COLA").into(),
+        Dl::Searching => l.t("SEARCHING…", "BUSCANDO…").into(),
+        Dl::Loading(f) => format!("↓ {:.0}%", f.clamp(0.0, 1.0) * 100.0),
+        Dl::Missing => l.t("NOT FOUND · AGAIN ↓", "NO ESTÁ · DE NUEVO ↓").into(),
+        Dl::Job(_, 0) => l.t("STARTING…", "EMPEZANDO…").into(),
+        Dl::Job(d, n) => format!("↓ {d}/{n}"),
+    })
 }
 
 fn filters(s: &State, size: [f32; 2]) -> El {
@@ -459,11 +605,26 @@ fn card(s: &State, shelf: &str, j: usize, it: &Item, w: f32, play: Play) -> El {
                 })
                 .child(text(label.to_string()).font(mono(11.0, 700.0)).color(paper())));
         } else {
-            let uri = it.uri.clone();
-            c = c.child(small_button(&format!("dl-{shelf}-{j}"), l.t("DOWNLOAD ↓", "DESCARGAR ↓")).on_press(move |s: &mut State| s.explore_download(&uri)));
+            c = c.child(card_download(s, &format!("dl-{shelf}-{j}"), &it.uri));
         }
+    } else if it.kind == "album" || it.kind == "playlist" {
+        // The whole album or playlist, with no need to open it.
+        c = c.child(card_download(s, &format!("dl-{shelf}-{j}"), &it.uri));
     }
     c
+}
+
+/// DOWNLOAD on a card, or what the download does with it now.
+fn card_download(s: &State, key: &str, uri: &str) -> El {
+    let l = s.lang;
+    let st = s.dl_state(uri, "");
+    let uri = uri.to_string();
+    match card_state(l, st) {
+        None => small_button(key, l.t("DOWNLOAD ↓", "DESCARGAR ↓")).on_press(move |s: &mut State| s.explore_download(&uri)),
+        Some(label) if st == Dl::Missing => small_button(key, &label).on_press(move |s: &mut State| s.explore_download(&uri)),
+        Some(label) => row().key(key).h(24.0).px(8.0).center().border(2.0, ink().alpha(0.35)).fill(if matches!(st, Dl::Queued) { Color::TRANSPARENT } else { yellow() }).role("img").label(&label)
+            .child(text(label.clone()).font(mono(11.0, 700.0)).color(ink())),
+    }
 }
 
 fn small_button(key: &str, label: &str) -> El {
@@ -595,9 +756,32 @@ fn header(s: &State, page: &Page, size: [f32; 2]) -> El {
         facts = facts.child(text(page.about.clone()).font(mono(12.0, 500.0)).color(ink()).wrap().max_lines(if v { 4 } else { 3 }).w_full());
     }
     let mut buttons = row().gaps(10.0, 10.0).flex_wrap().pt(4.0);
-    if page.kind == "album" || page.kind == "playlist" {
+    if (page.kind == "album" || page.kind == "playlist") && had < page.tracks.len() {
         let uri = page.uri.clone();
-        buttons = buttons.child(button("ex-download", l.t("DOWNLOAD ALL ↓", "DESCARGAR TODO ↓"), true).on_press(move |s: &mut State| s.explore_download(&uri)));
+        let left = page.tracks.len() - had;
+        buttons = buttons.child(match s.dl_state(&page.uri, "") {
+            Dl::None | Dl::Missing | Dl::Searching | Dl::Loading(_) => {
+                // With some songs there already, only the others download.
+                let label = if had == 0 {
+                    l.t("DOWNLOAD ALL ↓", "DESCARGAR TODO ↓").to_string()
+                } else {
+                    match l {
+                        Lang::En => format!("DOWNLOAD THE OTHER {left} ↓"),
+                        Lang::Es => format!("DESCARGAR LAS OTRAS {left} ↓"),
+                    }
+                };
+                button("ex-download", &label, true).on_press(move |s: &mut State| s.explore_download(&uri))
+            }
+            st => {
+                let label = match st {
+                    Dl::Job(_, 0) => l.t("STARTING…", "EMPEZANDO…").to_string(),
+                    Dl::Job(d, n) => format!("{} {d} / {n}", l.t("DOWNLOADING", "DESCARGANDO")),
+                    _ => l.t("IN THE QUEUE", "EN LA COLA").to_string(),
+                };
+                row().key("ex-download").h(46.0).px(20.0).center().fill(yellow()).border(2.0, ink()).role("img").label(&label)
+                    .child(text(label.clone()).font(mono(14.0, 600.0)).color(ink()))
+            }
+        });
     }
     if had > 0 {
         let (songs, _) = songs_of(s, &page.tracks, &page.image);
@@ -719,10 +903,13 @@ fn track_list(s: &State, screen: &str, page: &Page, size: [f32; 2]) -> El {
                     })
                     .child(text(if on { "❚❚" } else { "▶" }).font(mono(if on { 10.0 } else { 13.0 }, 700.0)).color(paper()))
             }
-            None => row().key(format!("trdl-{screen}-{i}")).size(30.0, 30.0).center().border(2.0, ink()).cursor(Cursor::Pointer).role("button").label(l.t("Download", "Descargar"))
-                .hover(red())
-                .on_press(move |s: &mut State| s.explore_download(&uri))
-                .child(text("↓").font(mono(15.0, 700.0)).color(ink())),
+            None => match row_state(format!("trdl-{screen}-{i}"), l, s.dl_state(&t.uri, &page.uri), &t.uri) {
+                Some(state) => state,
+                None => row().key(format!("trdl-{screen}-{i}")).size(30.0, 30.0).center().border(2.0, ink()).cursor(Cursor::Pointer).role("button").label(l.t("Download", "Descargar"))
+                    .hover(red())
+                    .on_press(move |s: &mut State| s.explore_download(&uri))
+                    .child(text("↓").font(mono(15.0, 700.0)).color(ink())),
+            },
         });
         if let Some(k) = at[i] {
             // A downloaded song: a double click on the row plays it. One click does nothing,
