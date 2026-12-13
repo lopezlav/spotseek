@@ -173,8 +173,8 @@ async fn run_in(o: Options, emit: Emitter, mut controls: mpsc::UnboundedReceiver
         slsk::remember_searches(d.join("searches.json"));
     }
 
-    // A YouTube link is one track from that exact video: Soulseek is not used (and not signed in to).
-    let from_youtube = ytmusic::video_id(&o.input).is_some();
+    // A YouTube link is one video, or the songs of a YouTube Music album, each from its exact video: Soulseek is not used (and not signed in to).
+    let from_youtube = ytmusic::video_id(&o.input).is_some() || ytmusic::album_id(&o.input).is_some();
     // Sign in to Soulseek while Spotify answers.
     let login = o.account.clone().filter(|_| !from_youtube).map(|(u, p)| {
         let server = o.server.clone();

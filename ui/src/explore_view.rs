@@ -365,8 +365,9 @@ fn screen(s: &State, key: &str, size: [f32; 2]) -> El {
     out = out.gap(26.0).child(header(s, page, size));
     if !page.tracks.is_empty() {
         let list = track_list(s, key, page, size);
-        out = out.child(if page.kind == "artist" {
-            col().w_full().gap(10.0).child(shelf_title(s, &format!("{key}#top"), s.lang.t("Popular", "Populares"), 0, false, pad)).child(list)
+        out = out.child(if page.kind == "artist" || page.kind == "channel" {
+            let name = if page.kind == "channel" { s.lang.t("Uploads", "Subidas") } else { s.lang.t("Popular", "Populares") };
+            col().w_full().gap(10.0).child(shelf_title(s, &format!("{key}#top"), name, 0, false, pad)).child(list)
         } else {
             list
         });
@@ -391,6 +392,7 @@ fn shelf_name(l: Lang, sec: &Section, page: &Page) -> String {
         "discovered" => l.t("Discovered on", "Descubierto en"),
         "appears" => l.t("Appears on", "Aparece en"),
         "artists" => l.t("Artists", "Artistas"),
+        "videos" => "Videos",
         "featuring" => return format!("{} {}", l.t("Featuring", "Con"), page.title),
         "more" => return format!("{} {}", l.t("More by", "Más de"), first(page)),
         _ => return sec.title.clone(),
@@ -411,6 +413,7 @@ fn state_line(s: &State, key: &str, load: Option<&Load>, pad: f32) -> El {
             false,
             true,
         ),
+        Some(Load::Failed(e)) if e == "not_found" && key.starts_with("youtube:") => (l.t("YOUTUBE MUSIC DOES NOT HAVE THIS PAGE: IT WAS REMOVED, OR THE LINK IS WRONG.", "YOUTUBE MUSIC NO TIENE ESTA PÁGINA: LA SACARON O EL LINK ESTÁ MAL.").to_string(), false, true),
         Some(Load::Failed(e)) if e == "not_found" => (
             match kind {
                 "playlist" => l.t("THIS PLAYLIST IS PRIVATE, OR IT DOES NOT EXIST. SPOTSEEK SEES ONLY PUBLIC PLAYLISTS.", "ESTA PLAYLIST ES PRIVADA O NO EXISTE. SPOTSEEK SOLO VE PLAYLISTS PÚBLICAS."),
@@ -423,6 +426,7 @@ fn state_line(s: &State, key: &str, load: Option<&Load>, pad: f32) -> El {
             false,
             true,
         ),
+        Some(Load::Failed(e)) if key.starts_with("youtube:") => (format!("{} {}", l.t("YOUTUBE MUSIC DID NOT ANSWER:", "YOUTUBE MUSIC NO RESPONDIÓ:"), e.to_uppercase()), true, false),
         Some(Load::Failed(e)) => (format!("{} {}", l.t("SPOTIFY DID NOT ANSWER:", "SPOTIFY NO RESPONDIÓ:"), e.to_uppercase()), true, false),
         _ => (l.t("LOADING…", "CARGANDO…").to_string(), false, false),
     };
@@ -438,7 +442,8 @@ fn state_line(s: &State, key: &str, load: Option<&Load>, pad: f32) -> El {
         // The same link in Spotify: there a signed-in person can see their own private playlist.
         let link = key.strip_prefix("link:").map(str::to_string).or_else(|| crate::explore::web_link(key));
         if let Some(link) = link.filter(|x| x.starts_with("http")) {
-            buttons = buttons.child(button("ex-gone-spotify", l.t("OPEN IN SPOTIFY ↗", "ABRIR EN SPOTIFY ↗"), false).on_press_tx(move |_: &mut State, tx: &mut Tx| {
+            let name = if key.starts_with("youtube:") { l.t("OPEN IN YOUTUBE MUSIC ↗", "ABRIR EN YOUTUBE MUSIC ↗") } else { l.t("OPEN IN SPOTIFY ↗", "ABRIR EN SPOTIFY ↗") };
+            buttons = buttons.child(button("ex-gone-spotify", name, false).on_press_tx(move |_: &mut State, tx: &mut Tx| {
                 let _ = tx.open_url(&link);
             }));
         }
@@ -478,6 +483,7 @@ fn kind_label(l: Lang, kind: &str) -> &'static str {
         "track" => l.t("SONG", "CANCIÓN"),
         "album" => l.t("ALBUM", "ÁLBUM"),
         "artist" => l.t("ARTIST", "ARTISTA"),
+        "channel" => l.t("CHANNEL", "CANAL"),
         "playlist" => "PLAYLIST",
         "user" => l.t("PROFILE", "PERFIL"),
         _ => l.t("GENRE", "GÉNERO"),
@@ -583,6 +589,15 @@ fn card(s: &State, shelf: &str, j: usize, it: &Item, w: f32, play: Play) -> El {
             c.on_double_press_tx(move |s: &mut State, tx: &mut Tx| {
                 s.explore_start(queue.clone(), at);
                 tx.wake_after(std::time::Duration::from_millis(100));
+            })
+        }
+        // A YouTube video has no page of its own: the card opens its artist or its channel.
+        None if it.youtube() && it.kind == "track" => {
+            let owner = it.artist.clone();
+            c.on_press(move |s: &mut State| {
+                if !owner.is_empty() && s.explore.current() != owner {
+                    s.explore.open_item(&owner, "");
+                }
             })
         }
         None => c.on_press(move |s: &mut State| s.explore.open_item(&uri, &album)),
@@ -727,10 +742,11 @@ fn header(s: &State, page: &Page, size: [f32; 2]) -> El {
     let l = s.lang;
     let v = vertical(size);
     let pad = ex_pad(size);
-    let round = page.kind == "artist";
+    let round = page.kind == "artist" || page.kind == "channel";
     let side = if tight(size) { 104.0 } else if v { 150.0 } else { 210.0 };
     let title_size = if tight(size) { 30.0 } else if v { 40.0 } else { 58.0 };
-    let label = text(kind_label(l, &page.kind)).font(mono(12.0, 700.0)).color(muted());
+    let yt = page.uri.starts_with("youtube:");
+    let label = text(if yt { format!("{} · YOUTUBE MUSIC", kind_label(l, &page.kind)) } else { kind_label(l, &page.kind).to_string() }).font(mono(12.0, 700.0)).color(muted());
     let title = text(page.title.to_uppercase()).key("ex-title").font(display(title_size)).color(ink()).wrap().max_lines(3).w_full();
     let mut facts = col().w_full().gap(6.0);
     if !page.subtitle.is_empty() {
@@ -791,7 +807,8 @@ fn header(s: &State, page: &Page, size: [f32; 2]) -> El {
         }));
     }
     if let Some(link) = crate::explore::web_link(&page.uri) {
-        buttons = buttons.child(button("ex-spotify", l.t("OPEN IN SPOTIFY ↗", "ABRIR EN SPOTIFY ↗"), false).on_press_tx(move |_: &mut State, tx: &mut Tx| {
+        let name = if yt { l.t("OPEN IN YOUTUBE MUSIC ↗", "ABRIR EN YOUTUBE MUSIC ↗") } else { l.t("OPEN IN SPOTIFY ↗", "ABRIR EN SPOTIFY ↗") };
+        buttons = buttons.child(button("ex-spotify", name, false).on_press_tx(move |_: &mut State, tx: &mut Tx| {
             let _ = tx.open_url(&link);
         }));
     }
@@ -813,7 +830,7 @@ fn stat_text(l: Lang, st: &str) -> String {
     if !l.es() {
         return st.to_string();
     }
-    st.replace("monthly listeners", "oyentes por mes").replace("followers", "seguidores").replace("saves", "guardados").replace("tracks", "canciones").replace("single", "sencillo").replace("compilation", "compilado").replace("album", "álbum")
+    st.replace("monthly listeners", "oyentes por mes").replace("subscribers", "suscriptores").replace("songs", "canciones").replace("minutes", "minutos").replace("followers", "seguidores").replace("saves", "guardados").replace("tracks", "canciones").replace("single", "sencillo").replace("compilation", "compilado").replace("album", "álbum")
 }
 
 /// Tracks as rows: cover, title and artists, BPM and key (when the playlist has them),
@@ -927,8 +944,13 @@ fn track_list(s: &State, screen: &str, page: &Page, size: [f32; 2]) -> El {
                 s.explore_start(queue.clone(), k);
                 tx.wake_after(std::time::Duration::from_millis(100));
             });
-        } else if !is_album && !t.youtube() {
-            // A YouTube result has no page here: only its download.
+        } else if t.youtube() {
+            // A YouTube result opens the page of its artist, or of the channel that uploaded it.
+            if !t.artist.is_empty() && t.artist != page.uri {
+                let owner = t.artist.clone();
+                r = r.cursor(Cursor::Pointer).on_press(move |s: &mut State| s.explore.open_item(&owner, ""));
+            }
+        } else if !is_album {
             let (uri, album) = (t.uri.clone(), t.album.clone());
             r = r.cursor(Cursor::Pointer).on_press(move |s: &mut State| s.explore.open_item(&uri, &album));
         }

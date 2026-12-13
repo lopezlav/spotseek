@@ -119,6 +119,8 @@ pub fn web_link(uri: &str) -> Option<String> {
     match s {
         "spotify" if !id.is_empty() => Some(format!("https://open.spotify.com/{kind}/{id}")),
         "youtube" if kind == "video" => youtube_id(uri).map(|id| format!("https://music.youtube.com/watch?v={id}")),
+        "youtube" if kind == "channel" && id.starts_with("UC") => Some(format!("https://music.youtube.com/channel/{id}")),
+        "youtube" if kind == "album" && id.starts_with("MPREb_") => Some(format!("https://music.youtube.com/browse/{id}")),
         _ => None,
     }
 }
@@ -203,6 +205,17 @@ pub fn uri_of_link(link: &str) -> Option<String> {
         && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-')
     {
         return Some(t.to_string());
+    }
+    // An artist, a channel or an album of YouTube Music.
+    let id_after = |tag: &str| t.split_once(tag).map(|(_, rest)| rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect::<String>());
+    if let Some(id) = id_after("youtube.com/channel/").filter(|id| id.starts_with("UC") && id.len() == 24) {
+        return Some(format!("youtube:channel:{id}"));
+    }
+    if let Some(id) = id_after("music.youtube.com/browse/").filter(|id| id.starts_with("MPREb_")) {
+        return Some(format!("youtube:album:{id}"));
+    }
+    if t.contains("youtube.com/") || t.contains("youtu.be/") {
+        return None;
     }
     for kind in ["playlist", "album", "artist", "track", "user"] {
         let tag = format!("/{kind}/");
@@ -512,6 +525,9 @@ impl Explore {
             serde_json::json!({"op": "browse"})
         } else if let Some(q) = key.strip_prefix("search:") {
             serde_json::json!({"op": "search", "q": q})
+        } else if key.starts_with("youtube:") {
+            // An artist, a channel or an album of YouTube Music.
+            serde_json::json!({"op": "yt_open", "uri": key})
         } else {
             serde_json::json!({"op": "open", "uri": key})
         };
@@ -657,6 +673,12 @@ mod tests {
         assert_eq!(uri_of_link("daft punk"), None);
         assert_eq!(uri_of_link(" spotify:playlist:37i9dQZF1DX8tZsk68tuDw ").as_deref(), Some("spotify:playlist:37i9dQZF1DX8tZsk68tuDw"));
         assert_eq!(uri_of_link("spotify:show:2MAi0BvDc6GTFvKFPXnkCL"), None);
+        assert_eq!(uri_of_link("https://music.youtube.com/channel/UCv2BMKyKtPl4cnpxu0Uq8PA?si=x").as_deref(), Some("youtube:channel:UCv2BMKyKtPl4cnpxu0Uq8PA"));
+        assert_eq!(uri_of_link("https://www.youtube.com/channel/UCv2BMKyKtPl4cnpxu0Uq8PA/videos").as_deref(), Some("youtube:channel:UCv2BMKyKtPl4cnpxu0Uq8PA"));
+        assert_eq!(uri_of_link("https://music.youtube.com/browse/MPREb_qq64tK2RH4y").as_deref(), Some("youtube:album:MPREb_qq64tK2RH4y"));
+        assert_eq!(uri_of_link("https://www.youtube.com/watch?v=lXc8EHmFXOM"), None);
+        assert_eq!(web_link("youtube:channel:UCv2BMKyKtPl4cnpxu0Uq8PA").as_deref(), Some("https://music.youtube.com/channel/UCv2BMKyKtPl4cnpxu0Uq8PA"));
+        assert_eq!(web_link("youtube:album:MPREb_qq64tK2RH4y").as_deref(), Some("https://music.youtube.com/browse/MPREb_qq64tK2RH4y"));
         // A podcast link is a Spotify link that Explore cannot open: not a text to search.
         assert!(spotify_link("https://open.spotify.com/show/2MAi0BvDc6GTFvKFPXnkCL?si=x"));
         assert!(!spotify_link("daft punk spotify:"));

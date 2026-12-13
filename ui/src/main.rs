@@ -597,6 +597,19 @@ fn scene_explore_delete(s: &mut State) {
     s.confirm_delete = Some("demo://ram-2".into());
 }
 
+/// The page of a YouTube channel: its uploads, each with DOWNLOAD.
+fn scene_explore_channel(s: &mut State) {
+    scene_explore(s);
+    let key = "youtube:channel:UC0000000000000000000001";
+    let mut tracks: Vec<explore::Item> = explore_page("youtube").sections.into_iter().flat_map(|x| x.items).filter(|t| t.note == "video").collect();
+    for t in &mut tracks {
+        t.artist = key.into();
+    }
+    let page = explore::Page { kind: "channel".into(), uri: key.into(), title: "Uploader 1".into(), stats: vec!["25.9K subscribers".into()], tracks, ..Default::default() };
+    s.explore.stack.push(key.into());
+    s.explore.pages.insert(key.into(), explore::Load::Ready(page));
+}
+
 fn scene_explore_playlist(s: &mut State) {
     explore_scene(s, "spotify:playlist:37i9dQZF1DX8tZsk68tuDw", "playlist");
 }
@@ -651,6 +664,7 @@ fn main() {
             ("explore-youtube-only", scene_explore_youtube_only),
             ("explore-youtube-off", scene_explore_youtube_off),
             ("explore-private", scene_explore_private),
+            ("explore-channel", scene_explore_channel),
             ("explore-delete", scene_explore_delete),
             ("explore-downloading", scene_explore_downloading),
             ("explore-downloaded", scene_explore_downloaded),
@@ -683,6 +697,9 @@ fn main() {
             if let Some(q) = k.strip_prefix("search:") {
                 s.explore.query = rune::TextEdit::new(q);
                 s.explore.search();
+            } else if k.starts_with("youtube:channel:") || k.starts_with("youtube:album:") {
+                // A page of YouTube Music.
+                s.explore.open_item(&k, "");
             } else if let Some(q) = k.strip_prefix("youtube:") {
                 // The search with the YouTube Music check on, at the ONLY YOUTUBE filter.
                 s.explore.query = rune::TextEdit::new(q);

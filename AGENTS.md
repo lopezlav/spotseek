@@ -63,6 +63,26 @@
   off and says so; the rest of the app works. `SPOTSEEK_EXPLORE=youtube:words` opens that search
   at the ONLY YOUTUBE filter. Scenes: `explore-youtube`, `explore-youtube-only`,
   `explore-youtube-off`. The fixtures have invented uploader names: keep it so (the repo is public).
+- YouTube Music pages in Explore: a press on a YouTube result opens the page of its artist or
+  of the channel that uploaded it (`youtube:channel:UC…`), and an artist's albums open too
+  (`youtube:album:MPREb_…`); `yt_open` in `engine/src/explore.rs`. A channel shows all its
+  uploads (up to 200, from yt-dlp's list; YouTube Music itself gives 10). DOWNLOAD ALL on a
+  YouTube album downloads each song from its own video. `SPOTSEEK_EXPLORE=youtube:channel:UC…`
+  opens one; scene `explore-channel`. The test files in `engine/testdata/ytmusic/browse_*.json`
+  have invented names and ids.
+- A download from Explore stays in Explore (`dl_uri`, `dl_queue` and `dl_state` in
+  `ui/src/model.rs`): a bar at the bottom shows the session, each song shows its state, more
+  items wait in a queue, and the session asks no question. DETAILS or the PASTE tab shows the
+  usual download screen of the same session. `SPOTSEEK_EXPLORE_DOWNLOAD=uri,uri` presses DOWNLOAD
+  at launch (with `SPOTSEEK_EXPLORE`). Scenes: `explore-downloading`, `explore-downloaded`.
+  A test window with a temp `SPOTSEEK_CONFIG_DIR` still signs in to Soulseek with the account
+  of the conf file: use YouTube links for such tests when Juan uses the app.
+- A page that is private or gone says so (`not_found` from the backend; scene
+  `explore-private`). `SPOTSEEK_EXPLORE_DEBUG=1` prints the start of Spotify's raw answers.
+- DELETE on a downloaded song (details panel, Explore rows and player) asks first, then moves
+  the file to the system trash (`delete_file` in `ui/src/model.rs`). Scene: `explore-delete`.
+- Every converted file has the wanted bitrate (320 kbps by default), from YouTube too; only an
+  mp3 that is already at or below it is copied as it is.
 - A downloaded song drags out of the window as its file (`drags` in `ui/src/view.rs`), into a DJ
   program or Finder. macOS only: Rune starts no system drag on Windows and Linux yet.
 - Try a branch as an installed app: `scripts/install-dev.sh` builds the checkout as

@@ -473,7 +473,10 @@ impl State {
     /// The pasted text as a Spotify link, or None.
     pub fn link_url(&self) -> Option<String> {
         // A YouTube link (Explore's YouTube results) downloads that video.
-        spotify_link(&self.link.text).or_else(|| crate::explore::youtube_id(&self.link.text).map(|id| format!("https://music.youtube.com/watch?v={id}")))
+        spotify_link(&self.link.text)
+            .or_else(|| crate::explore::youtube_id(&self.link.text).map(|id| format!("https://music.youtube.com/watch?v={id}")))
+            // An album of YouTube Music (Explore's DOWNLOAD ALL on its page).
+            .or_else(|| crate::explore::uri_of_link(&self.link.text).filter(|u| u.starts_with("youtube:album:")).and_then(|u| crate::explore::web_link(&u)))
     }
 
     /// Enter in Explore's search field: a YouTube link downloads that video, a Spotify link

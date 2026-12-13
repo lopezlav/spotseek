@@ -1,6 +1,7 @@
 //! YouTube Music with no account and no API key: the requests of its web player
 //! (`music.youtube.com/youtubei/v1`). Explore's YouTube results come from here, and a YouTube
-//! link becomes a collection of one track that is downloaded from that exact video.
+//! link becomes a collection of one track that is downloaded from that exact video. The pages
+//! of an artist, a channel and an album come from the same requests (`browse`).
 //!
 //! A search asks two lists: songs (releases of labels, which Spotify mostly has too) and videos
 //! (uploads: bootlegs, edits, sets, which Spotify does not have).
@@ -39,6 +40,51 @@ pub struct Song {
     pub official: bool,
     /// Who uploaded a video, when that is not the artist.
     pub by: String,
+    /// The page of the artist or of the uploader (a channel id, "UC…"), when it is known.
+    pub owner: String,
+}
+
+/// An album, a single or an EP on an artist's page.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Release {
+    /// The browse id ("MPREb_…").
+    pub id: String,
+    pub title: String,
+    /// "Single • 2025", "2023".
+    pub sub: String,
+    pub image: String,
+}
+
+/// The page of an artist or of a channel that uploads videos.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Channel {
+    pub id: String,
+    pub name: String,
+    pub image: String,
+    /// "1.2M" (subscribers), or empty.
+    pub subs: String,
+    /// An artist of YouTube Music (songs, albums), not a channel of uploads.
+    pub artist: bool,
+    /// An artist's top songs.
+    pub songs: Vec<Song>,
+    pub videos: Vec<Song>,
+    /// "Albums", "Singles & EPs": each with its releases.
+    pub shelves: Vec<(String, Vec<Release>)>,
+}
+
+/// An album with its songs.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Album {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    /// The artist's page (a channel id).
+    pub owner: String,
+    /// "Single • 2014", and "4 songs • 24 minutes".
+    pub sub: String,
+    pub about: String,
+    pub image: String,
+    pub tracks: Vec<Song>,
 }
 
 impl Song {
@@ -163,7 +209,7 @@ fn song_from(id: String, kind: &str, raw_title: String, by: &[String], thumbs: &
     match kind {
         // A song of a release: artists, then the album.
         "MUSIC_VIDEO_TYPE_ATV" => {
-            let album = by.get(1).filter(|g| by.len() >= 3 && clock(g).is_none()).cloned().unwrap_or_default();
+            let album = by.get(1).filter(|g| by.len() >= 3 && clock(g).is_none() && !g.ends_with("plays") && !g.ends_with("views")).cloned().unwrap_or_default();
             Some(Song { id, title: raw_title, artist: first, album, secs, plays, image: image(thumbs, 300), ..Default::default() })
         }
         "MUSIC_VIDEO_TYPE_OMV" | "MUSIC_VIDEO_TYPE_UGC" | "MUSIC_VIDEO_TYPE_OFFICIAL_SOURCE_MUSIC" => {
@@ -191,9 +237,134 @@ pub fn search_songs(v: &Value) -> Vec<Song> {
             let mut by = cols.get(1).map(|c| groups(c)).unwrap_or_default();
             // The plays of a song are in a column of their own.
             by.extend(cols.get(2).map(|c| groups(c)).unwrap_or_default());
-            song_from(id, &first_str(it, "musicVideoType"), cols.first().map(|c| runs_text(c)).unwrap_or_default(), &by, &it["thumbnail"]["musicThumbnailRenderer"]["thumbnail"]["thumbnails"])
+            // In an album the length is in a fixed column.
+            for c in it["fixedColumns"].as_array().into_iter().flatten() {
+                by.extend(groups(&c["musicResponsiveListItemFixedColumnRenderer"]["text"]));
+            }
+            let mut song = song_from(id, &first_str(it, "musicVideoType"), cols.first().map(|c| runs_text(c)).unwrap_or_default(), &by, &it["thumbnail"]["musicThumbnailRenderer"]["thumbnail"]["thumbnails"])?;
+            song.owner = cols.get(1).map(|c| owner_of(c)).unwrap_or_default();
+            Some(song)
         })
         .collect()
+}
+
+/// The channel id of the artist or the uploader that a text links to (its first such link).
+fn owner_of(text: &Value) -> String {
+    runs(text)
+        .iter()
+        .find_map(|r| {
+            let b = &r["navigationEndpoint"]["browseEndpoint"];
+            let kind = b["browseEndpointContextSupportedConfigs"]["browseEndpointContextMusicConfig"]["pageType"].as_str().unwrap_or("");
+            (kind == "MUSIC_PAGE_TYPE_ARTIST" || kind == "MUSIC_PAGE_TYPE_USER_CHANNEL").then(|| b["browseId"].as_str().unwrap_or("").to_string())
+        })
+        .unwrap_or_default()
+}
+
+/// The cards of a shelf of a page: videos, and albums or singles.
+fn shelf_cards(shelf: &Value) -> (Vec<Song>, Vec<Release>) {
+    let (mut videos, mut releases) = (Vec::new(), Vec::new());
+    for it in shelf["contents"].as_array().into_iter().flatten() {
+        let it = &it["musicTwoRowItemRenderer"];
+        let thumbs = &it["thumbnailRenderer"]["musicThumbnailRenderer"]["thumbnail"]["thumbnails"];
+        let title = runs_text(&it["title"]);
+        let nav = &it["navigationEndpoint"];
+        if let Some(id) = nav["watchEndpoint"]["videoId"].as_str() {
+            if let Some(mut song) = song_from(id.to_string(), &first_str(nav, "musicVideoType"), title, &groups(&it["subtitle"]), thumbs) {
+                song.owner = owner_of(&it["subtitle"]);
+                videos.push(song);
+            }
+        } else if first_str(nav, "pageType") == "MUSIC_PAGE_TYPE_ALBUM" {
+            let id = nav["browseEndpoint"]["browseId"].as_str().unwrap_or("").to_string();
+            if !id.is_empty() && !title.is_empty() {
+                releases.push(Release { id, title, sub: runs_text(&it["subtitle"]), image: image(thumbs, 300) });
+            }
+        }
+    }
+    (videos, releases)
+}
+
+/// The page of an artist or of a channel (a `browse` answer for its id).
+pub fn channel_page(v: &Value, id: &str) -> Option<Channel> {
+    let header = v["header"].as_object()?.values().next()?;
+    let name = runs_text(&header["title"]);
+    if name.is_empty() {
+        return None;
+    }
+    let artist = v["header"].get("musicImmersiveHeaderRenderer").is_some();
+    let mut thumbs = Vec::new();
+    find_all(header, "thumbnails", &mut thumbs);
+    let mut subs = Vec::new();
+    find_all(header, "subscriberCountText", &mut subs);
+    let mut ch = Channel { id: id.to_string(), name, artist, image: thumbs.first().map(|t| image(t, 300)).unwrap_or_default(), subs: subs.first().map(|t| runs_text(t)).unwrap_or_default(), ..Default::default() };
+    let mut lists = Vec::new();
+    find_all(v, "sectionListRenderer", &mut lists);
+    for c in lists.first().and_then(|l| l["contents"].as_array()).into_iter().flatten() {
+        if let Some(shelf) = c.get("musicShelfRenderer") {
+            ch.songs.extend(search_songs(shelf));
+        } else if let Some(shelf) = c.get("musicCarouselShelfRenderer") {
+            let title = runs_text(&shelf["header"]["musicCarouselShelfBasicHeaderRenderer"]["title"]);
+            let (videos, releases) = shelf_cards(shelf);
+            ch.videos.extend(videos);
+            if !releases.is_empty() {
+                ch.shelves.push((title, releases));
+            }
+        }
+    }
+    for s in ch.songs.iter_mut().chain(ch.videos.iter_mut()) {
+        if s.owner.is_empty() {
+            s.owner = id.to_string();
+        }
+    }
+    Some(ch)
+}
+
+/// An album (a `browse` answer for its id): the header and the songs in their order.
+pub fn album_page(v: &Value, id: &str) -> Option<Album> {
+    let mut headers = Vec::new();
+    find_all(v, "musicResponsiveHeaderRenderer", &mut headers);
+    let h = headers.first()?;
+    let title = runs_text(&h["title"]);
+    let artist = runs_text(&h["straplineTextOne"]);
+    let mut thumbs = Vec::new();
+    find_all(&h["thumbnail"], "thumbnails", &mut thumbs);
+    let cover = thumbs.first().map(|t| image(t, 300)).unwrap_or_default();
+    let mut tracks = search_songs(&v["contents"]);
+    for t in &mut tracks {
+        t.album = title.clone();
+        if t.artist.is_empty() {
+            t.artist = artist.clone();
+        }
+        if t.image.is_empty() {
+            t.image = cover.clone();
+        }
+    }
+    if title.is_empty() || tracks.is_empty() {
+        return None;
+    }
+    let sub = [runs_text(&h["subtitle"]), runs_text(&h["secondSubtitle"])].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" • ");
+    Some(Album { id: id.to_string(), title, artist, owner: owner_of(&h["straplineTextOne"]), sub, about: String::new(), image: cover, tracks })
+}
+
+/// The id of a YouTube Music album: `youtube:album:MPREb_…`, or its link (`…/browse/MPREb_…`).
+pub fn album_id(input: &str) -> Option<String> {
+    let s = input.trim();
+    let rest = match s.strip_prefix("youtube:album:") {
+        Some(id) => id,
+        None => s.split_once("music.youtube.com/browse/")?.1,
+    };
+    let id: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+    (id.starts_with("MPREb_") && id.len() > 8).then_some(id)
+}
+
+/// The id of a channel or of an artist: `youtube:channel:UC…`, or a link with `/channel/UC…`.
+pub fn channel_id(input: &str) -> Option<String> {
+    let s = input.trim();
+    let rest = match s.strip_prefix("youtube:channel:") {
+        Some(id) => id,
+        None => s.split_once("youtube.com/channel/")?.1,
+    };
+    let id: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+    (id.starts_with("UC") && id.len() == 24).then_some(id)
 }
 
 /// The one video of a "next" answer (what the player shows for a video id).
@@ -311,6 +482,18 @@ impl YtMusic {
         Ok(merge(list(songs), list(videos)))
     }
 
+    /// The page of an artist or of a channel. YouTube Music shows at most 10 videos of a
+    /// channel here; all its uploads are asked from yt-dlp (`explore.rs`).
+    pub async fn channel(&self, id: &str) -> Result<Channel> {
+        let v = self.post("browse", json!({"browseId": id})).await?;
+        channel_page(&v, id).ok_or_else(|| anyhow!("not_found"))
+    }
+
+    pub async fn album(&self, id: &str) -> Result<Album> {
+        let v = self.post("browse", json!({"browseId": id})).await?;
+        album_page(&v, id).ok_or_else(|| anyhow!("not_found"))
+    }
+
     /// What a video is: title, artist, album, length and picture.
     pub async fn video(&self, id: &str) -> Result<Song> {
         let v = self.post("next", json!({"videoId": id, "isAudioOnly": true, "enablePersistentPlaylistPanel": true})).await?;
@@ -321,6 +504,12 @@ impl YtMusic {
 /// A YouTube link as a collection of one track. The track keeps the video id, so the download
 /// takes that exact video.
 pub async fn collection(input: &str) -> Result<Collection> {
+    // An album of YouTube Music: each song is downloaded from its own video.
+    if let Some(id) = album_id(input) {
+        let a = YtMusic::new().album(&id).await.map_err(|_| anyhow!("YouTube Music does not have this album"))?;
+        let tracks = a.tracks.iter().map(|s| Track { id: s.id.clone(), artist: s.artist.clone(), title: s.title.clone(), album: a.title.clone(), duration: s.secs, yt: s.id.clone() }).collect();
+        return Ok(Collection { kind: "album".into(), name: a.title, artist: a.artist, cover: a.image, tracks });
+    }
     let id = video_id(input).ok_or_else(|| anyhow!("cannot read a YouTube video id from {input:?}"))?;
     let s = YtMusic::new().video(&id).await?;
     let track = Track { id: s.id.clone(), artist: s.artist.clone(), title: s.title.clone(), album: s.album.clone(), duration: s.secs, yt: s.id.clone() };
@@ -334,6 +523,52 @@ mod tests {
     fn fixture(name: &str) -> Value {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/ytmusic").join(name);
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn the_page_of_an_artist() {
+        let ch = channel_page(&fixture("browse_artist.json"), "UC0000000000000000000009").unwrap();
+        assert!(ch.artist && !ch.name.is_empty() && !ch.image.is_empty());
+        assert_eq!(ch.subs, "30");
+        assert_eq!(ch.songs.len(), 5);
+        assert!(ch.songs.iter().all(|s| s.id.len() == 11 && !s.title.is_empty() && !s.video && s.owner.starts_with("UC")));
+        let names: Vec<&str> = ch.shelves.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(names, ["Albums", "Singles & EPs"]);
+        assert!(ch.shelves.iter().all(|(_, l)| !l.is_empty() && l.iter().all(|r| r.id.starts_with("MPREb_") && !r.title.is_empty() && !r.image.is_empty())));
+        assert_eq!(ch.shelves[1].1[0].sub, "Single • 2025");
+        // Its videos are uploads of another channel: they keep that channel as their page.
+        assert!(!ch.videos.is_empty() && ch.videos.iter().all(|v| v.video && v.owner.starts_with("UC") && v.owner != ch.id));
+    }
+
+    #[test]
+    fn the_page_of_a_channel_of_uploads() {
+        let ch = channel_page(&fixture("browse_channel.json"), "UC0000000000000000000009").unwrap();
+        assert!(!ch.artist && ch.songs.is_empty() && ch.shelves.is_empty());
+        assert_eq!(ch.videos.len(), 3);
+        assert!(ch.videos.iter().all(|v| v.video && !v.official && v.id.len() == 11 && v.plays > 0));
+        assert!(channel_page(&json!({"contents": {}}), "UC1").is_none(), "a page with no header is not a channel");
+    }
+
+    #[test]
+    fn the_page_of_an_album() {
+        let a = album_page(&fixture("browse_album.json"), "MPREb_fake00001").unwrap();
+        assert!(!a.title.is_empty() && !a.artist.is_empty() && !a.image.is_empty() && a.owner.starts_with("UC"));
+        assert_eq!(a.sub, "Single • 2014 • 4 songs • 24 minutes");
+        assert_eq!(a.tracks.len(), 4);
+        assert_eq!((a.tracks[0].secs, a.tracks[0].plays), (338, 137_000));
+        assert!(a.tracks.iter().all(|t| t.id.len() == 11 && !t.video && t.album == a.title && !t.artist.is_empty() && !t.image.is_empty()));
+        assert!(album_page(&json!({}), "MPREb_x").is_none());
+    }
+
+    #[test]
+    fn links_of_pages() {
+        assert_eq!(album_id("youtube:album:MPREb_qq64tK2RH4y").as_deref(), Some("MPREb_qq64tK2RH4y"));
+        assert_eq!(album_id("https://music.youtube.com/browse/MPREb_qq64tK2RH4y?si=x").as_deref(), Some("MPREb_qq64tK2RH4y"));
+        assert_eq!(album_id("https://music.youtube.com/watch?v=lXc8EHmFXOM"), None);
+        assert_eq!(channel_id("youtube:channel:UCv2BMKyKtPl4cnpxu0Uq8PA").as_deref(), Some("UCv2BMKyKtPl4cnpxu0Uq8PA"));
+        assert_eq!(channel_id("https://www.youtube.com/channel/UCv2BMKyKtPl4cnpxu0Uq8PA/videos").as_deref(), Some("UCv2BMKyKtPl4cnpxu0Uq8PA"));
+        assert_eq!(channel_id("youtube:channel:short"), None);
+        assert_eq!(video_id("https://music.youtube.com/browse/MPREb_qq64tK2RH4y"), None);
     }
 
     #[test]

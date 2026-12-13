@@ -15,6 +15,7 @@
 //! {"id":4,"op":"open","uri":"spotify:artist:…"}     → {"id":4,"page":{…}}  (artist, album, playlist, page, genre)
 //! {"id":5,"op":"image","url":"https://i.scdn.co/…"} → {"id":5,"path":"DIR/img/….jpg"}
 //! {"id":6,"op":"yt_search","q":"daft punk"}         → {"id":6,"page":{…}}  (YouTube Music: one section of tracks)
+//! {"id":8,"op":"yt_open","uri":"youtube:channel:UC…"} → {"id":8,"page":{…}}  (an artist or a channel; `youtube:album:MPREb_…` is an album)
 //! {"id":7,"op":"yt_check"}                          → {"id":7,"ok":true,"version":"…"} or {"id":7,"ok":false,"error":"…"}
 //! any failure                                       → {"id":N,"error":"…"}
 //! ```
@@ -678,6 +679,49 @@ impl Client {
         Ok(Page { kind: "youtube".into(), title: q.to_string(), sections: vec![Section { key: "youtube".into(), title: "YouTube Music".into(), items }], ..Default::default() })
     }
 
+    /// A page of YouTube Music: an artist or a channel (`youtube:channel:UC…`), or an album
+    /// (`youtube:album:MPREb_…`). A channel that uploads videos shows all its uploads (from
+    /// yt-dlp; without it, the few that YouTube Music gives).
+    pub async fn yt_open(&self, uri: &str) -> Result<Page> {
+        use crate::ytmusic::{album_id, channel_id};
+        if let Some(id) = album_id(uri) {
+            let a = self.yt.album(&id).await?;
+            let owner = if a.owner.is_empty() { String::new() } else { format!("youtube:channel:{}", a.owner) };
+            let tracks = a.tracks.iter().map(|s| Item { image: String::new(), artist: owner.clone(), ..yt_item(s) }).collect();
+            // The artist, as a card that opens the artist's page (as on a Spotify album).
+            let mut sections = Vec::new();
+            if !owner.is_empty() {
+                sections.push(Section { key: "artists".into(), title: "Artists".into(), items: vec![Item { kind: "artist".into(), uri: owner, title: a.artist.clone(), source: "youtube".into(), ..Default::default() }] });
+            }
+            return Ok(Page { kind: "album".into(), uri: format!("youtube:album:{id}"), title: a.title, subtitle: a.artist, image: a.image, stats: vec![a.sub], tracks, sections, ..Default::default() });
+        }
+        let id = channel_id(uri).ok_or_else(|| anyhow!("cannot open {uri}"))?;
+        let ch = self.yt.channel(&id).await?;
+        let own = format!("youtube:channel:{id}");
+        let mut page = Page { kind: if ch.artist { "artist" } else { "channel" }.into(), uri: own.clone(), title: ch.name.clone(), image: ch.image.clone(), ..Default::default() };
+        if !ch.subs.is_empty() && ch.subs != "0" {
+            page.stats.push(format!("{} subscribers", ch.subs));
+        }
+        if ch.artist {
+            page.tracks = ch.songs.iter().map(yt_item).collect();
+            for (title, list) in &ch.shelves {
+                let items = list.iter().map(|r| Item { kind: "album".into(), uri: format!("youtube:album:{}", r.id), title: r.title.clone(), subtitle: r.sub.clone(), image: r.image.clone(), source: "youtube".into(), ..Default::default() }).collect();
+                // The keys of Spotify's artist page, so the window names the shelves the same.
+                let key = if title.starts_with("Singles") { "singles".to_string() } else { title.to_lowercase() };
+                page.sections.push(Section { key, title: title.clone(), items });
+            }
+            if !ch.videos.is_empty() {
+                page.sections.push(Section { key: "videos".into(), title: "Videos".into(), items: ch.videos.iter().map(yt_item).collect() });
+            }
+        } else {
+            // All the uploads, newest first. YouTube Music itself gives 10 at most.
+            let all = yt_uploads(&id, &ch.name).await.unwrap_or_default();
+            let list = if all.len() >= ch.videos.len() { all } else { ch.videos.clone() };
+            page.tracks = list.iter().map(|s| Item { artist: own.clone(), ..yt_item(s) }).collect();
+        }
+        Ok(page)
+    }
+
     /// A local copy of an image (kept in the cache folder).
     pub async fn image(&self, url: &str) -> Result<PathBuf> {
         use sha2::{Digest, Sha256};
@@ -708,8 +752,44 @@ pub fn yt_item(s: &crate::ytmusic::Song) -> Item {
         source: "youtube".into(),
         note: if !s.video { "" } else if s.official { "clip" } else { "video" }.into(),
         by: s.by.clone(),
+        // The page of the artist or of the uploader.
+        artist: if s.owner.is_empty() { String::new() } else { format!("youtube:channel:{}", s.owner) },
         ..Default::default()
     }
+}
+
+/// The uploads of a channel, newest first (at most 200), from yt-dlp's list of its videos.
+async fn yt_uploads(channel: &str, name: &str) -> Result<Vec<crate::ytmusic::Song>> {
+    let mut c = crate::convert::command("yt-dlp");
+    c.args(["--no-warnings", "--ignore-config", "--flat-playlist", "--playlist-end", "200", "--print", "%(id)s\t%(duration)s\t%(view_count)s\t%(title)s"])
+        .arg(format!("https://www.youtube.com/channel/{channel}/videos"))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let out = tokio::time::timeout(std::time::Duration::from_secs(40), c.output()).await.map_err(|_| anyhow!("yt-dlp does not answer"))??;
+    Ok(String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| upload_line(l, channel, name)).collect())
+}
+
+/// One line of that list: id, seconds, views, title (tabs between them).
+fn upload_line(line: &str, channel: &str, name: &str) -> Option<crate::ytmusic::Song> {
+    let mut p = line.splitn(4, '\t');
+    let (id, secs, views, raw) = (p.next()?, p.next()?, p.next()?, p.next()?);
+    if id.len() != 11 || raw.trim().is_empty() {
+        return None;
+    }
+    let (artist, title) = crate::ytmusic::video_names(raw.trim(), name);
+    let by = if crate::rank::norm(&artist) == crate::rank::norm(name) { String::new() } else { name.to_string() };
+    Some(crate::ytmusic::Song {
+        id: id.to_string(),
+        title,
+        artist,
+        secs: secs.parse::<f64>().map(|x| x.round() as u32).unwrap_or(0),
+        plays: views.parse::<f64>().map(|x| x as u64).unwrap_or(0),
+        image: format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"),
+        video: true,
+        by,
+        owner: channel.to_string(),
+        ..Default::default()
+    })
 }
 
 /// YouTube downloads need yt-dlp. Its version, or why it cannot run.
@@ -813,6 +893,7 @@ async fn answer(c: &Client, r: &Request) -> Value {
         "search" => c.search(r.q.trim()).await,
         "open" => c.open(&r.uri).await,
         "yt_search" => c.yt_search(r.q.trim()).await,
+        "yt_open" => c.yt_open(&r.uri).await,
         "yt_check" => {
             return match yt_check().await {
                 Ok(v) => json!({"id": r.id, "ok": true, "version": v}),
@@ -884,6 +965,17 @@ mod tests {
     fn fixture(name: &str) -> Value {
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/explore").join(format!("{name}.json"));
         serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_line_of_the_uploads_list() {
+        let s = upload_line("abcdefghijk\t270.0\t379\tSome Artist - A Song (Bootleg)", "UC0000000000000000000001", "Uploader 1").unwrap();
+        assert_eq!((s.id.as_str(), s.secs, s.plays, s.artist.as_str(), s.title.as_str(), s.by.as_str()), ("abcdefghijk", 270, 379, "Some Artist", "A Song (Bootleg)", "Uploader 1"));
+        assert!(s.video && !s.official && s.owner == "UC0000000000000000000001");
+        // A video with no "Artist - Title": the channel is the artist. No length: 0.
+        let s = upload_line("abcdefghijk\tNA\tNA\tLive at the club", "UC0000000000000000000001", "Uploader 1").unwrap();
+        assert_eq!((s.artist.as_str(), s.by.as_str(), s.secs, s.plays), ("Uploader 1", "", 0, 0));
+        assert!(upload_line("ERROR: something", "UC1", "x").is_none());
     }
 
     #[test]
