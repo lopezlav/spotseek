@@ -159,7 +159,9 @@ pub fn fit(t: &Track, f: &SharedFile) -> u32 {
     // Another version of the song.
     let plain = format!(" {name} ").replace(" original mix ", " ");
     let plain = plain.trim();
-    if VERSION_WORDS.iter().any(|w| has_words(plain, w) && !has_words(&full_title, w)) {
+    // A word of the artist's own name is not a version ("Little Mix", "Sir Mix-A-Lot").
+    let all_artists = norm(&t.artist);
+    if VERSION_WORDS.iter().any(|w| has_words(plain, w) && !has_words(&full_title, w) && !has_words(&all_artists, w)) {
         s -= 35.0;
     } else {
         let folders = norm(&f.filename[..f.filename.len() - f.filename.rsplit(['\\', '/']).next().unwrap_or("").len()]);
@@ -414,6 +416,8 @@ mod tests {
         assert!(fit(&t, &original) >= 95, "{}", fit(&t, &original));
         assert!(fit(&t, &dj_mix) < 75, "{}", fit(&t, &dj_mix));
         assert!(fit(&t, &in_remixes) < fit(&t, &good) && fit(&t, &in_remixes) >= 50);
+        let band = track("Little Mix", "Shout Out to My Ex", 246);
+        assert!(fit(&band, &file(r"music\Little Mix\Little Mix - Shout Out to My Ex.mp3", 1, Some(320), Some(246))) >= 95);
         let mix = track("Daft Punk", "One More Time - Extended Mix", 321);
         assert!(fit(&mix, &file(r"a\Daft Punk - One More Time (Extended Mix).mp3", 1, Some(320), Some(321))) >= 90);
     }
