@@ -15,6 +15,13 @@ use crate::State;
 
 #[derive(Deserialize, Default, Clone, Debug, PartialEq)]
 #[serde(default)]
+pub struct ArtistLink {
+    pub name: String,
+    pub uri: String,
+}
+
+#[derive(Deserialize, Default, Clone, Debug, PartialEq)]
+#[serde(default)]
 pub struct Item {
     /// track, album, artist, playlist, user, page.
     pub kind: String,
@@ -29,6 +36,8 @@ pub struct Item {
     pub year: u32,
     pub album: String,
     pub artist: String,
+    /// Every artist or channel linked on this item (in order).
+    pub artists: Vec<ArtistLink>,
     pub color: String,
     /// "youtube" for a result of YouTube Music (its uri is `youtube:video:ID`).
     pub source: String,
@@ -41,6 +50,21 @@ pub struct Item {
 impl Item {
     pub fn youtube(&self) -> bool {
         self.source == "youtube"
+    }
+
+    /// Every navigable artist or channel on this item, excluding `current` (if non-empty) and deduplicated by URI.
+    pub fn owner_links(&self, current: &str) -> Vec<ArtistLink> {
+        let mut out: Vec<ArtistLink> = if !self.artists.is_empty() {
+            self.artists.clone()
+        } else if !self.artist.is_empty() {
+            let name = if !self.by.is_empty() { self.by.clone() } else { self.subtitle.clone() };
+            vec![ArtistLink { name, uri: self.artist.clone() }]
+        } else {
+            Vec::new()
+        };
+        let mut seen = HashSet::new();
+        out.retain(|a| !a.uri.is_empty() && (current.is_empty() || a.uri != current) && seen.insert(a.uri.clone()));
+        out
     }
 }
 
@@ -79,6 +103,8 @@ pub struct Song {
     pub album: String,
     /// The artist or channel (its uri), so the player can open it.
     pub artist_uri: String,
+    /// Every artist or channel on the song, so the player can pick one when there are several.
+    pub artists: Vec<ArtistLink>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -255,6 +281,8 @@ pub struct Explore {
     pub expanded: HashSet<String>,
     /// A track to point at when its album opens (its uri).
     pub highlight: String,
+    /// Open picker when an item has multiple artists or channels: `(item title, choices)`.
+    pub pick_artists: Option<(String, Vec<ArtistLink>)>,
     /// The player: the downloaded songs of the list a song was played from, and which one it
     /// is at. Empty: no player.
     pub queue: std::sync::Arc<Vec<Song>>,
@@ -285,6 +313,7 @@ impl Explore {
             pages: HashMap::new(),
             expanded: HashSet::new(),
             highlight: String::new(),
+            pick_artists: None,
             queue: Default::default(),
             at: 0,
             yt_on: false,
@@ -422,10 +451,12 @@ impl Explore {
 
     pub fn hide(&mut self) {
         self.open = false;
+        self.pick_artists = None;
     }
 
     /// Goes to a screen (a Spotify uri, HOME or `search:…`).
     pub fn go(&mut self, key: &str) {
+        self.pick_artists = None;
         if key.is_empty() || self.current() == key {
             return;
         }
@@ -437,6 +468,7 @@ impl Explore {
     }
 
     pub fn back(&mut self) -> bool {
+        self.pick_artists = None;
         if self.stack.len() > 1 {
             self.stack.pop();
             let cur = self.current().to_string();
@@ -448,6 +480,7 @@ impl Explore {
 
     /// The start screen, with nothing on the stack.
     pub fn home(&mut self) {
+        self.pick_artists = None;
         self.stack = vec![HOME.into()];
         self.load(HOME);
         self.load(BROWSE);
@@ -493,6 +526,7 @@ impl Explore {
 
     /// Opens an item: a track opens its album, with the track marked.
     pub fn open_item(&mut self, uri: &str, album: &str) {
+        self.pick_artists = None;
         if uri.starts_with("spotify:track:") {
             // With no album (a pasted track link) the backend finds it: the screen key is the
             // track, and the screen is its album.
@@ -501,6 +535,23 @@ impl Explore {
         } else {
             self.highlight.clear();
             self.go(uri);
+        }
+    }
+
+    /// Opens the artist or channel when there is one, or opens a picker when there are several.
+    pub fn open_owners(&mut self, title: &str, mut owners: Vec<ArtistLink>) {
+        let cur = self.current().to_string();
+        let mut seen = HashSet::new();
+        owners.retain(|a| !a.uri.is_empty() && a.uri != cur && seen.insert(a.uri.clone()));
+        match owners.len() {
+            0 => {}
+            1 => {
+                let uri = owners.remove(0).uri;
+                self.open_item(&uri, "");
+            }
+            _ => {
+                self.pick_artists = Some((title.to_string(), owners));
+            }
         }
     }
 
@@ -792,5 +843,24 @@ mod tests {
         e.waiting.lock().unwrap().insert(8, Want::Page("spotify:album:z".into()));
         e.got(r#"{"id":8,"error":"Spotify returned HTTP 500"}"#);
         assert_eq!(e.page("spotify:album:z"), Some(&Load::Failed("Spotify returned HTTP 500".into())));
+    }
+
+    #[test]
+    fn artist_picker_opens_only_for_multiple_owners() {
+        let mut e = Explore::new(None, false);
+        let a1 = ArtistLink { name: "Artist One".into(), uri: "youtube:channel:UC0000000000000000000001".into() };
+        let a2 = ArtistLink { name: "Artist Two".into(), uri: "youtube:channel:UC0000000000000000000002".into() };
+        // Two distinct channels: opens the picker instead of jumping straight to the first.
+        e.open_owners("Collab", vec![a1.clone(), a2.clone(), a1.clone()]);
+        assert_eq!(e.current(), HOME);
+        assert_eq!(e.pick_artists.as_ref().map(|(t, list)| (t.as_str(), list.len())), Some(("Collab", 2)));
+        // Picking one navigates and closes the picker.
+        e.open_item(&a1.uri, "");
+        assert_eq!(e.current(), a1.uri);
+        assert!(e.pick_artists.is_none());
+        // Already on a1's page: only a2 remains, so it navigates straight to a2 with no picker.
+        e.open_owners("Collab", vec![a1.clone(), a2.clone()]);
+        assert_eq!(e.current(), a2.uri);
+        assert!(e.pick_artists.is_none());
     }
 }

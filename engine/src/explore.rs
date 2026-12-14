@@ -51,6 +51,14 @@ const SEED: &[(&str, &str)] = &[
 /// Tracks shown for a playlist (a download reads the full list another way).
 const PLAYLIST_MAX: usize = 300;
 
+/// One artist or channel linked on a track or album.
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct ArtistLink {
+    pub name: String,
+    pub uri: String,
+}
+
 /// One thing on a page: a track, album, artist, playlist, user, or a genre page.
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
 #[serde(default)]
@@ -80,6 +88,9 @@ pub struct Item {
     /// The first artist (its uri).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub artist: String,
+    /// Every artist or channel linked on this item (in order).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub artists: Vec<ArtistLink>,
     /// A colour for a genre card ("#dc148c").
     #[serde(skip_serializing_if = "String::is_empty")]
     pub color: String,
@@ -287,6 +298,14 @@ pub fn item_of(v: &Value) -> Option<Item> {
         year,
         album: st(d, "albumOfTrack.uri"),
         artist: arr(d, "artists.items").first().map(|a| st(a, "uri")).unwrap_or_default(),
+        artists: arr(d, "artists.items")
+            .iter()
+            .filter_map(|a| {
+                let uri = st(a, "uri");
+                let name = st(a, "profile.name");
+                (!uri.is_empty() && !name.is_empty()).then_some(ArtistLink { name, uri })
+            })
+            .collect(),
         uri,
         ..Default::default()
     })
@@ -687,10 +706,28 @@ impl Client {
         if let Some(id) = album_id(uri) {
             let a = self.yt.album(&id).await?;
             let owner = if a.owner.is_empty() { String::new() } else { format!("youtube:channel:{}", a.owner) };
-            let tracks = a.tracks.iter().map(|s| Item { image: String::new(), artist: owner.clone(), ..yt_item(s) }).collect();
-            // The artist, as a card that opens the artist's page (as on a Spotify album).
+            let album_artists: Vec<ArtistLink> = a.owners.iter().map(|(n, cid)| ArtistLink { name: if n.is_empty() { a.artist.clone() } else { n.clone() }, uri: format!("youtube:channel:{cid}") }).collect();
+            let tracks = a
+                .tracks
+                .iter()
+                .map(|s| {
+                    let mut it = yt_item(s);
+                    it.image.clear();
+                    if it.artist.is_empty() {
+                        it.artist = owner.clone();
+                    }
+                    if it.artists.is_empty() {
+                        it.artists = album_artists.clone();
+                    }
+                    it
+                })
+                .collect();
+            // The artists, as cards that open each artist's page (as on a Spotify album).
             let mut sections = Vec::new();
-            if !owner.is_empty() {
+            if !album_artists.is_empty() {
+                let items = album_artists.iter().map(|al| Item { kind: "artist".into(), uri: al.uri.clone(), title: al.name.clone(), source: "youtube".into(), ..Default::default() }).collect();
+                sections.push(Section { key: "artists".into(), title: "Artists".into(), items });
+            } else if !owner.is_empty() {
                 sections.push(Section { key: "artists".into(), title: "Artists".into(), items: vec![Item { kind: "artist".into(), uri: owner, title: a.artist.clone(), source: "youtube".into(), ..Default::default() }] });
             }
             return Ok(Page { kind: "album".into(), uri: format!("youtube:album:{id}"), title: a.title, subtitle: a.artist, image: a.image, stats: vec![a.sub], tracks, sections, ..Default::default() });
@@ -752,9 +789,21 @@ pub fn yt_item(s: &crate::ytmusic::Song) -> Item {
         source: "youtube".into(),
         note: if !s.video { "" } else if s.official { "clip" } else { "video" }.into(),
         by: s.by.clone(),
-        // The album (when known) and the page of the artist or of the uploader.
+        // The album (when known) and the pages of the artist(s) or uploader.
         album: if s.album_id.is_empty() { String::new() } else { format!("youtube:album:{}", s.album_id) },
         artist: if s.owner.is_empty() { String::new() } else { format!("youtube:channel:{}", s.owner) },
+        artists: s
+            .owners
+            .iter()
+            .map(|(name, id)| ArtistLink {
+                name: if name.is_empty() {
+                    if !s.by.is_empty() { s.by.clone() } else { s.artist.clone() }
+                } else {
+                    name.clone()
+                },
+                uri: format!("youtube:channel:{id}"),
+            })
+            .collect(),
         ..Default::default()
     }
 }

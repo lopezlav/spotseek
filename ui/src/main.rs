@@ -59,6 +59,7 @@ fn on_key(s: &mut State, ev: &KeyEvent, _: &mut Tx) -> bool {
     match &ev.key {
         Key::Escape if s.settings_open => s.close_settings(),
         Key::Escape if s.login_open => s.login_open = false,
+        Key::Escape if s.in_explore() && s.explore.pick_artists.is_some() => s.explore.pick_artists = None,
         Key::Enter if s.settings_open => s.close_settings(),
         Key::Enter if s.login_open => s.sign_in(),
         Key::Escape if s.hover_started.is_some() => s.stop_hover(),
@@ -597,6 +598,19 @@ fn scene_explore_delete(s: &mut State) {
     s.confirm_delete = Some("demo://ram-2".into());
 }
 
+/// Picking which channel to open when a song has several artists.
+fn scene_explore_artists(s: &mut State) {
+    scene_explore_youtube_only(s);
+    s.explore.pick_artists = Some((
+        "Gorila (feat. Arruinaguacho)".into(),
+        vec![
+            explore::ArtistLink { name: "Poncho".into(), uri: "youtube:channel:UC0000000000000000000001".into() },
+            explore::ArtistLink { name: "Omar Varela".into(), uri: "youtube:channel:UC0000000000000000000002".into() },
+            explore::ArtistLink { name: "MYKKA".into(), uri: "youtube:channel:UC0000000000000000000003".into() },
+        ],
+    ));
+}
+
 /// The page of a YouTube channel: its uploads, each with DOWNLOAD.
 fn scene_explore_channel(s: &mut State) {
     scene_explore(s);
@@ -666,6 +680,7 @@ fn main() {
             ("explore-private", scene_explore_private),
             ("explore-channel", scene_explore_channel),
             ("explore-delete", scene_explore_delete),
+            ("explore-artists", scene_explore_artists),
             ("explore-downloading", scene_explore_downloading),
             ("explore-downloaded", scene_explore_downloaded),
             ("explore-artist", scene_explore_artist),

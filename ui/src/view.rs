@@ -137,6 +137,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(settings_panel(s, size));
     } else if s.login_open {
         root = root.child(login_window(s, size));
+    } else if s.in_explore() && s.explore.pick_artists.is_some() {
+        root = root.child(explore_view::artist_picker(s, size));
     }
     root
 }

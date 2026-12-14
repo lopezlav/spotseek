@@ -42,6 +42,8 @@ pub struct Song {
     pub by: String,
     /// The page of the artist or of the uploader (a channel id, "UC…"), when it is known.
     pub owner: String,
+    /// Every artist or channel linked on the item: `(name, channel_id)`.
+    pub owners: Vec<(String, String)>,
     /// The album's browse id ("MPREb_…"), when it is known.
     pub album_id: String,
 }
@@ -82,6 +84,8 @@ pub struct Album {
     pub artist: String,
     /// The artist's page (a channel id).
     pub owner: String,
+    /// Every artist linked on the album: `(name, channel_id)`.
+    pub owners: Vec<(String, String)>,
     /// "Single • 2014", and "4 songs • 24 minutes".
     pub sub: String,
     pub about: String,
@@ -244,10 +248,15 @@ pub fn search_songs(v: &Value) -> Vec<Song> {
                 by.extend(groups(&c["musicResponsiveListItemFixedColumnRenderer"]["text"]));
             }
             let mut song = song_from(id, &first_str(it, "musicVideoType"), cols.first().map(|c| runs_text(c)).unwrap_or_default(), &by, &it["thumbnail"]["musicThumbnailRenderer"]["thumbnail"]["thumbnails"])?;
-            song.owner = cols.get(1).map(|c| owner_of(c)).unwrap_or_default();
-            if song.owner.is_empty() {
-                song.owner = browse_of(&it["menu"], &["MUSIC_PAGE_TYPE_ARTIST", "MUSIC_PAGE_TYPE_USER_CHANNEL"]);
+            song.owners = cols.get(1).map(|c| owners_of(c)).unwrap_or_default();
+            if song.owners.is_empty() {
+                let id = browse_of(&it["menu"], &["MUSIC_PAGE_TYPE_ARTIST", "MUSIC_PAGE_TYPE_USER_CHANNEL"]);
+                if !id.is_empty() {
+                    let name = if !song.by.is_empty() { song.by.clone() } else { song.artist.clone() };
+                    song.owners.push((name, id));
+                }
             }
+            song.owner = song.owners.first().map(|(_, id)| id.clone()).unwrap_or_default();
             let aid = cols.get(1).map(|c| browse_of(c, &["MUSIC_PAGE_TYPE_ALBUM"])).unwrap_or_default();
             let aid = if aid.is_empty() { browse_of(&it["menu"], &["MUSIC_PAGE_TYPE_ALBUM"]) } else { aid };
             if aid.starts_with("MPREb_") {
@@ -270,9 +279,18 @@ fn browse_of(v: &Value, kinds: &[&str]) -> String {
         .unwrap_or_default()
 }
 
-/// The channel id of the artist or the uploader that a text links to (its first such link).
-fn owner_of(text: &Value) -> String {
-    browse_of(text, &["MUSIC_PAGE_TYPE_ARTIST", "MUSIC_PAGE_TYPE_USER_CHANNEL"])
+/// Every artist or uploader channel linked in `text`, in order, deduplicated by channel id.
+fn owners_of(text: &Value) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for r in runs(text) {
+        let b = &r["navigationEndpoint"]["browseEndpoint"];
+        let kind = b["browseEndpointContextSupportedConfigs"]["browseEndpointContextMusicConfig"]["pageType"].as_str().unwrap_or("");
+        let id = b["browseId"].as_str().unwrap_or("");
+        if (kind == "MUSIC_PAGE_TYPE_ARTIST" || kind == "MUSIC_PAGE_TYPE_USER_CHANNEL") && !id.is_empty() && !out.iter().any(|(_, x)| x == id) {
+            out.push((r["text"].as_str().unwrap_or("").trim().to_string(), id.to_string()));
+        }
+    }
+    out
 }
 
 /// The cards of a shelf of a page: videos, and albums or singles.
@@ -285,10 +303,15 @@ fn shelf_cards(shelf: &Value) -> (Vec<Song>, Vec<Release>) {
         let nav = &it["navigationEndpoint"];
         if let Some(id) = nav["watchEndpoint"]["videoId"].as_str() {
             if let Some(mut song) = song_from(id.to_string(), &first_str(nav, "musicVideoType"), title, &groups(&it["subtitle"]), thumbs) {
-                song.owner = owner_of(&it["subtitle"]);
-                if song.owner.is_empty() {
-                    song.owner = owner_of(&it["menu"]);
+                song.owners = owners_of(&it["subtitle"]);
+                if song.owners.is_empty() {
+                    let cid = browse_of(&it["menu"], &["MUSIC_PAGE_TYPE_ARTIST", "MUSIC_PAGE_TYPE_USER_CHANNEL"]);
+                    if !cid.is_empty() {
+                        let name = if !song.by.is_empty() { song.by.clone() } else { song.artist.clone() };
+                        song.owners.push((name, cid));
+                    }
                 }
+                song.owner = song.owners.first().map(|(_, id)| id.clone()).unwrap_or_default();
                 videos.push(song);
             }
         } else if first_str(nav, "pageType") == "MUSIC_PAGE_TYPE_ALBUM" {
@@ -329,6 +352,9 @@ pub fn channel_page(v: &Value, id: &str) -> Option<Channel> {
         }
     }
     for s in ch.songs.iter_mut().chain(ch.videos.iter_mut()) {
+        if s.owners.is_empty() {
+            s.owners.push((ch.name.clone(), id.to_string()));
+        }
         if s.owner.is_empty() {
             s.owner = id.to_string();
         }
@@ -360,7 +386,9 @@ pub fn album_page(v: &Value, id: &str) -> Option<Album> {
         return None;
     }
     let sub = [runs_text(&h["subtitle"]), runs_text(&h["secondSubtitle"])].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" • ");
-    Some(Album { id: id.to_string(), title, artist, owner: owner_of(&h["straplineTextOne"]), sub, about: String::new(), image: cover, tracks })
+    let owners = owners_of(&h["straplineTextOne"]);
+    let owner = owners.first().map(|(_, id)| id.clone()).unwrap_or_default();
+    Some(Album { id: id.to_string(), title, artist, owner, owners, sub, about: String::new(), image: cover, tracks })
 }
 
 /// The id of a YouTube Music album: `youtube:album:MPREb_…`, or its link (`…/browse/MPREb_…`).
@@ -697,6 +725,39 @@ mod tests {
         let songs = search_songs(&item);
         assert_eq!(songs.len(), 1);
         assert_eq!(songs[0].owner, "UC0000000000000000000042");
+        assert_eq!(songs[0].owners, vec![("Artist Name".into(), "UC0000000000000000000042".into())]);
         assert_eq!(songs[0].album_id, "MPREb_test12345");
+    }
+
+    #[test]
+    fn multiple_artists_keep_every_channel() {
+        let artist_run = |name: &str, id: &str| json!({
+            "text": name,
+            "navigationEndpoint": {"browseEndpoint": {"browseId": id, "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}
+        });
+        let item = json!({
+            "musicResponsiveListItemRenderer": {
+                "playlistItemData": {"videoId": "xyz12345678"},
+                "flexColumns": [
+                    {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Collab", "navigationEndpoint": {"watchEndpoint": {"videoId": "xyz12345678", "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": "MUSIC_VIDEO_TYPE_ATV"}}}}}]}}},
+                    {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [
+                        artist_run("Artist One", "UC0000000000000000000001"),
+                        {"text": ", "},
+                        {"text": "Unlinked Artist"},
+                        {"text": " & "},
+                        artist_run("Artist Two", "UC0000000000000000000002"),
+                        {"text": " • "},
+                        {"text": "3:00"}
+                    ]}}}
+                ]
+            }
+        });
+        let songs = search_songs(&item);
+        assert_eq!(songs.len(), 1);
+        assert_eq!(songs[0].owner, "UC0000000000000000000001");
+        assert_eq!(songs[0].owners, vec![
+            ("Artist One".into(), "UC0000000000000000000001".into()),
+            ("Artist Two".into(), "UC0000000000000000000002".into()),
+        ]);
     }
 }
