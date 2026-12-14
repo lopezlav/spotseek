@@ -17,6 +17,8 @@ pub struct Track {
     pub title: String,
     pub album: String,
     pub duration: u32,
+    /// The track's own page when it has audio there (SoundCloud), else empty.
+    pub url: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -32,7 +34,8 @@ pub struct Collection {
 
 /// `(kind, id)` from a link, or a bare id (a playlist).
 pub fn detect(input: &str) -> Result<(String, String)> {
-    let re = regex::Regex::new(r"/(playlist|album|track)/([A-Za-z0-9]+)").unwrap();
+    // `/playlist/ID` in a web link, `:playlist:ID` in a spotify: link.
+    let re = regex::Regex::new(r"[/:](playlist|album|track)[/:]([A-Za-z0-9]+)").unwrap();
     if let Some(m) = re.captures(input) {
         return Ok((m[1].to_string(), m[2].to_string()));
     }
@@ -162,13 +165,13 @@ fn item_id(uri: &str) -> Option<String> {
 fn track_from_item(it: &TrackItem) -> Track {
     let artist = it.artists.first().map(|a| first_artist(&a.name)).unwrap_or_else(|| first_artist(&it.subtitle));
     let title = if it.title.is_empty() { it.name.clone() } else { it.title.clone() };
-    Track { id: item_id(&it.uri).unwrap_or_default(), artist, title, album: String::new(), duration: (it.duration / 1000) as u32 }
+    Track { id: item_id(&it.uri).unwrap_or_default(), artist, title, album: String::new(), duration: (it.duration / 1000) as u32, url: String::new() }
 }
 
 fn track_from_entity(e: &Entity) -> Track {
     let artist = e.artists.first().map(|a| first_artist(&a.name)).unwrap_or_else(|| first_artist(&e.subtitle));
     let title = if e.name.is_empty() { e.title.clone() } else { e.name.clone() };
-    Track { id: item_id(&e.uri).unwrap_or_default(), artist, title, album: String::new(), duration: (e.duration / 1000) as u32 }
+    Track { id: item_id(&e.uri).unwrap_or_default(), artist, title, album: String::new(), duration: (e.duration / 1000) as u32, url: String::new() }
 }
 
 pub fn b62_to_hex(s: &str) -> Result<String> {
@@ -257,10 +260,43 @@ fn ordered(by_id: &HashMap<String, Track>, ids: &[String]) -> Vec<Track> {
     ids.iter().filter_map(|id| by_id.get(id)).filter(|t| !t.title.is_empty()).cloned().collect()
 }
 
+/// A `spotify.link` share link (what the Spotify apps copy): it leads to the real link.
+pub fn is_short_link(input: &str) -> bool {
+    let t = input.trim();
+    let rest = t.strip_prefix("https://").or_else(|| t.strip_prefix("http://")).unwrap_or(t);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("").to_ascii_lowercase();
+    host == "spotify.link" || host == "spotify.app.link"
+}
+
+/// The `open.spotify.com` link a share link leads to: where its redirects end, else the first
+/// such link in its page.
+async fn follow_short_link(http: &Http, input: &str) -> Result<String> {
+    let resp = http.0.get(input.trim()).send().await?;
+    let end = resp.url().to_string();
+    if detect(&end).is_ok() && end.contains("open.spotify.com") {
+        return Ok(end);
+    }
+    let body = resp.text().await.unwrap_or_default();
+    long_link_in(&body).ok_or_else(|| anyhow!("the share link did not lead to a playlist, album or track"))
+}
+
+/// The first `open.spotify.com/{playlist,album,track}/ID` in a page.
+fn long_link_in(page: &str) -> Option<String> {
+    let re = regex::Regex::new(r"open\.spotify\.com/(?:[a-z-]+/)*?(playlist|album|track)/([A-Za-z0-9]{10,})").unwrap();
+    re.captures(page).map(|m| format!("https://open.spotify.com/{}/{}", &m[1], &m[2]))
+}
+
 /// Reads a public Spotify playlist, album or track.
 pub async fn extract(input: &str) -> Result<Collection> {
-    let (kind, id) = detect(input)?;
     let http = Http::new();
+    let long;
+    let input = if is_short_link(input) {
+        long = follow_short_link(&http, input).await?;
+        long.as_str()
+    } else {
+        input
+    };
+    let (kind, id) = detect(input)?;
     let (e, token) = http.embed(&kind, &id).await?;
     let cover = e.cover();
     match kind.as_str() {
@@ -355,6 +391,14 @@ mod tests {
     fn ids() {
         assert_eq!(detect("https://open.spotify.com/intl-es/album/4aawyAB9vmqN3uQ7FjRGTy?si=x").unwrap(), ("album".into(), "4aawyAB9vmqN3uQ7FjRGTy".into()));
         assert!(detect("https://example.com/nothing").is_err());
+        assert_eq!(detect("spotify:user:spotify:playlist:37i9dQZF1DXcBWIGoYBM5M").unwrap(), ("playlist".into(), "37i9dQZF1DXcBWIGoYBM5M".into()));
+        assert_eq!(detect("https://open.spotify.com/embed/playlist/37i9dQZF1DXcBWIGoYBM5M").unwrap().1, "37i9dQZF1DXcBWIGoYBM5M");
+        assert!(is_short_link("https://spotify.link/AbCdEf12345") && is_short_link("spotify.app.link/x"));
+        assert!(!is_short_link("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"));
+        let page = r#"<html><a href="https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=abc">Open</a>"#;
+        assert_eq!(long_link_in(page).unwrap(), "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M");
+        assert_eq!(long_link_in("open.spotify.com/intl-es/album/4aawyAB9vmqN3uQ7FjRGTy").unwrap(), "https://open.spotify.com/album/4aawyAB9vmqN3uQ7FjRGTy");
+        assert!(long_link_in("nothing").is_none());
         let h = b62_to_hex("4aawyAB9vmqN3uQ7FjRGTy").unwrap();
         assert_eq!(h.len(), 32);
         assert_eq!(hex_to_b62(&h).unwrap(), "4aawyAB9vmqN3uQ7FjRGTy");
