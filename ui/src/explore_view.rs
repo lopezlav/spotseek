@@ -560,7 +560,7 @@ fn songs_of(s: &State, items: &[Item], cover: &str) -> (Arc<Vec<Song>>, Vec<Opti
     for t in items {
         let path = if t.kind == "track" { s.have_item(t) } else { None };
         at.push(path.map(|path| {
-            songs.push(Song { path, title: t.title.clone(), artist: t.subtitle.clone(), image: if t.image.is_empty() { cover.to_string() } else { t.image.clone() }, secs: t.secs, album: t.album.clone() });
+            songs.push(Song { path, title: t.title.clone(), artist: t.subtitle.clone(), image: if t.image.is_empty() { cover.to_string() } else { t.image.clone() }, secs: t.secs, album: t.album.clone(), artist_uri: t.artist.clone() });
             songs.len() - 1
         }));
     }
@@ -602,10 +602,16 @@ fn card(s: &State, shelf: &str, j: usize, it: &Item, w: f32, play: Play) -> El {
         }
         None => c.on_press(move |s: &mut State| s.explore.open_item(&uri, &album)),
     };
+    let sub_el = if it.kind == "track" && !it.artist.is_empty() && it.artist != s.explore.current() {
+        let hint = if it.youtube() { l.t("Open channel", "Abrir canal") } else { l.t("Open artist", "Abrir artista") };
+        row().w_full().child(owner_link(format!("cardch-{shelf}-{j}"), sub, it.artist.clone(), hint, false))
+    } else {
+        text(sub).font(mono(11.0, 500.0)).color(muted()).truncate().w_full()
+    };
     c = c
         .child(pic(s, format!("pic-{shelf}-{j}"), &it.image, &it.title, w, round, j))
         .child(text(it.title.to_uppercase()).font(mono(13.0, 700.0)).color(ink()).wrap().max_lines(2).w_full())
-        .child(text(sub).font(mono(11.0, 500.0)).color(muted()).truncate().w_full());
+        .child(sub_el);
     if it.kind == "track" {
         if let Some((queue, at)) = play {
             // Already downloaded: it plays, and it drags out to another app.
@@ -751,7 +757,21 @@ fn header(s: &State, page: &Page, size: [f32; 2]) -> El {
     let mut facts = col().w_full().gap(6.0);
     if !page.subtitle.is_empty() {
         let sub = if page.subtitle == "Verified artist" { l.t("VERIFIED ARTIST", "ARTISTA VERIFICADO").to_string() } else { page.subtitle.to_uppercase() };
-        facts = facts.child(text(sub).font(mono(14.0, 700.0)).color(ink()).wrap().max_lines(2).w_full());
+        let artist_uri = (page.kind == "album")
+            .then(|| page.sections.iter().find(|x| x.key == "artists").and_then(|x| x.items.first()).map(|a| a.uri.clone()))
+            .flatten()
+            .filter(|u| !u.is_empty());
+        facts = facts.child(if let Some(uri) = artist_uri {
+            let hint = if yt { l.t("Open channel", "Abrir canal") } else { l.t("Open artist", "Abrir artista") };
+            row().w_full().child(
+                row().key("ex-head-artist").pr(3.0).center_y().shrink().min_w(0.0).cursor(Cursor::Pointer).role("link").label(hint)
+                    .hover(yellow())
+                    .on_press(move |s: &mut State| s.explore.open_item(&uri, ""))
+                    .child(text(format!("{sub} →")).font(mono(14.0, 700.0)).color(ink()).truncate().shrink().min_w(0.0)),
+            )
+        } else {
+            text(sub).font(mono(14.0, 700.0)).color(ink()).wrap().max_lines(2).w_full()
+        });
     }
     for st in &page.stats {
         facts = facts.child(text(stat_text(l, st).to_uppercase()).font(mono(12.0, 600.0)).color(muted()).wrap().w_full());
@@ -874,25 +894,55 @@ fn track_list(s: &State, screen: &str, page: &Page, size: [f32; 2]) -> El {
         let names_w = (size[0] - (pad - 8.0).max(0.0) * 2.0 - beside).max(60.0);
         let mut names = col().grow(1.0).min_w(0.0).gap(2.0)
             .child(ticker(&format!("tt-{screen}-{i}"), &t.title.to_uppercase(), names_w, 13.0, 700.0, ink(), false));
-        let mut sub = t.subtitle.to_uppercase();
-        if !t.note.is_empty() {
-            // A YouTube video: the artist's own music video, or an upload and who uploaded it.
-            // YouTube says which one it is.
+        let can_owner = !t.artist.is_empty() && t.artist != page.uri;
+        let owner_hint = if t.youtube() { l.t("Open channel", "Abrir canal") } else { l.t("Open artist", "Abrir artista") };
+        let plays_tail = if t.plays > 0 && wide {
+            let what = if t.note.is_empty() { l.t("PLAYS", "REPRODUCCIONES") } else { l.t("VIEWS", "VISTAS") };
+            format!(" · {} {what}", short_count(t.plays))
+        } else {
+            String::new()
+        };
+        if can_owner && !t.note.is_empty() && t.note != "clip" && !t.by.is_empty() {
+            // A YouTube upload by another channel: the uploader name opens their channel.
+            let prefix = format!("{} · {} {} ", t.subtitle.to_uppercase(), l.t("UPLOAD", "SUBIDA"), l.t("BY", "DE"));
+            let mut sub_row = row().w_full().center_y()
+                .child(text(prefix).font(mono(11.0, 500.0)).color(muted()).truncate().shrink().min_w(0.0))
+                .child(owner_link(format!("trch-{screen}-{i}"), t.by.to_uppercase(), t.artist.clone(), owner_hint, false));
+            if !plays_tail.is_empty() {
+                sub_row = sub_row.child(text(plays_tail).font(mono(11.0, 500.0)).color(muted()).truncate().shrink().min_w(0.0));
+            }
+            names = names.child(sub_row);
+        } else if can_owner && !t.subtitle.is_empty() {
+            // Artist or channel name opens their page (works even on downloaded songs).
+            let mut tail = String::new();
             if t.note == "clip" {
-                sub = format!("{sub} · {}", l.t("MUSIC VIDEO", "VIDEO OFICIAL"));
-            } else {
-                sub = format!("{sub} · {}", l.t("UPLOAD", "SUBIDA"));
-                if !t.by.is_empty() {
-                    sub = format!("{sub} {} {}", l.t("BY", "DE"), t.by.to_uppercase());
+                tail = format!(" · {}", l.t("MUSIC VIDEO", "VIDEO OFICIAL"));
+            } else if !t.note.is_empty() {
+                tail = format!(" · {}", l.t("UPLOAD", "SUBIDA"));
+            }
+            tail.push_str(&plays_tail);
+            let mut sub_row = row().w_full().center_y()
+                .child(owner_link(format!("trch-{screen}-{i}"), t.subtitle.to_uppercase(), t.artist.clone(), owner_hint, false));
+            if !tail.is_empty() {
+                sub_row = sub_row.child(text(tail).font(mono(11.0, 500.0)).color(muted()).truncate().shrink().min_w(0.0));
+            }
+            names = names.child(sub_row);
+        } else {
+            let mut sub = t.subtitle.to_uppercase();
+            if !t.note.is_empty() {
+                if t.note == "clip" {
+                    sub = format!("{sub} · {}", l.t("MUSIC VIDEO", "VIDEO OFICIAL"));
+                } else {
+                    sub = format!("{sub} · {}", l.t("UPLOAD", "SUBIDA"));
+                    if !t.by.is_empty() {
+                        sub = format!("{sub} {} {}", l.t("BY", "DE"), t.by.to_uppercase());
+                    }
                 }
             }
-        }
-        if t.plays > 0 && wide {
-            let what = if t.note.is_empty() { l.t("PLAYS", "REPRODUCCIONES") } else { l.t("VIEWS", "VISTAS") };
-            sub = format!("{sub} · {} {what}", short_count(t.plays));
-        }
-        if !sub.is_empty() {
-            names = names.child(text(sub).font(mono(11.0, 500.0)).color(muted()).truncate().w_full());
+            sub.push_str(&plays_tail);
+            if !sub.is_empty() {
+                names = names.child(text(sub).font(mono(11.0, 500.0)).color(muted()).truncate().w_full());
+            }
         }
         let mut r = row().key(format!("tr-{screen}-{i}")).w_full().h(52.0).px(8.0).gap(12.0).center_y()
             .fill(if mark { yellow() } else { Color::TRANSPARENT })
@@ -945,10 +995,16 @@ fn track_list(s: &State, screen: &str, page: &Page, size: [f32; 2]) -> El {
                 tx.wake_after(std::time::Duration::from_millis(100));
             });
         } else if t.youtube() {
-            // A YouTube result opens the page of its artist, or of the channel that uploaded it.
-            if !t.artist.is_empty() && t.artist != page.uri {
-                let owner = t.artist.clone();
-                r = r.cursor(Cursor::Pointer).on_press(move |s: &mut State| s.explore.open_item(&owner, ""));
+            // A YouTube result opens the page of its artist or uploader (or its album when no channel is known).
+            let target = if !t.artist.is_empty() && t.artist != page.uri {
+                t.artist.clone()
+            } else if !t.album.is_empty() && t.album != page.uri {
+                t.album.clone()
+            } else {
+                String::new()
+            };
+            if !target.is_empty() {
+                r = r.cursor(Cursor::Pointer).on_press(move |s: &mut State| s.explore.open_item(&target, ""));
             }
         } else if !is_album {
             let (uri, album) = (t.uri.clone(), t.album.clone());
@@ -957,6 +1013,16 @@ fn track_list(s: &State, screen: &str, page: &Page, size: [f32; 2]) -> El {
         list = list.child(r);
     }
     list
+}
+
+/// An inline link to an artist or YouTube channel (opens its page inside Explore).
+fn owner_link(key: String, label: String, owner: String, hint: &'static str, dark: bool) -> El {
+    let fg = if dark { paper().alpha(0.82) } else { ink().alpha(0.75) };
+    let hv = if dark { red() } else { yellow() };
+    row().key(key).pr(3.0).center_y().shrink().min_w(0.0).cursor(Cursor::Pointer).role("link").label(hint)
+        .hover(hv)
+        .on_press(move |s: &mut State| s.explore.open_item(&owner, ""))
+        .child(text(format!("{label} →")).font(mono(11.0, 600.0)).color(fg).truncate().shrink().min_w(0.0))
 }
 
 /// 1019558711 → "1.0B"; 395931 → "396K".
@@ -999,15 +1065,30 @@ fn player_bar(s: &State, size: [f32; 2]) -> El {
         .label(l.t("Show the file in its folder", "Mostrar el archivo en su carpeta"))
         .on_press(move |_: &mut State| reveal(&path));
     let names = |w: f32| {
-        let album = song.album.clone();
-        let mut sub = song.artist.to_uppercase();
-        if n > 1 {
-            sub = format!("{sub} · {}/{n}", at + 1);
-        }
-        col().w(w).gap(2.0)
-            .child(drags(ticker("exp-title", &song.title.to_uppercase(), w, 13.0, 700.0, paper(), false), &song.path).cursor(Cursor::Pointer).role("button").label(l.t("Open the album", "Abrir el álbum"))
-                .on_press(move |s: &mut State| s.explore.go(&album)))
-            .child(text(sub).font(mono(11.0, 500.0)).color(paper().alpha(0.6)).truncate().w(w))
+        let target = if song.album.is_empty() { song.artist_uri.clone() } else { song.album.clone() };
+        let title = drags(ticker("exp-title", &song.title.to_uppercase(), w, 13.0, 700.0, paper(), false), &song.path);
+        let title = if target.is_empty() {
+            title
+        } else {
+            let lbl = if song.album.is_empty() { l.t("Open channel", "Abrir canal") } else { l.t("Open the album", "Abrir el álbum") };
+            title.cursor(Cursor::Pointer).role("button").label(lbl).on_press(move |s: &mut State| s.explore.go(&target))
+        };
+        let sub_el = if !song.artist_uri.is_empty() && !song.artist.is_empty() {
+            let hint = if song.artist_uri.starts_with("youtube:") { l.t("Open channel", "Abrir canal") } else { l.t("Open artist", "Abrir artista") };
+            let mut r = row().w(w).center_y()
+                .child(owner_link("exp-artist".into(), song.artist.to_uppercase(), song.artist_uri.clone(), hint, true));
+            if n > 1 {
+                r = r.child(text(format!(" · {}/{n}", at + 1)).font(mono(11.0, 500.0)).color(paper().alpha(0.6)).truncate().shrink().min_w(0.0));
+            }
+            r
+        } else {
+            let mut sub = song.artist.to_uppercase();
+            if n > 1 {
+                sub = format!("{sub} · {}/{n}", at + 1);
+            }
+            text(sub).font(mono(11.0, 500.0)).color(paper().alpha(0.6)).truncate().w(w)
+        };
+        col().w(w).gap(2.0).child(title).child(sub_el)
     };
     let secs = song.secs as f64;
     let del_w = delete_w(s, &song.path, true);

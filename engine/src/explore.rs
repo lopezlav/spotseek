@@ -752,7 +752,8 @@ pub fn yt_item(s: &crate::ytmusic::Song) -> Item {
         source: "youtube".into(),
         note: if !s.video { "" } else if s.official { "clip" } else { "video" }.into(),
         by: s.by.clone(),
-        // The page of the artist or of the uploader.
+        // The album (when known) and the page of the artist or of the uploader.
+        album: if s.album_id.is_empty() { String::new() } else { format!("youtube:album:{}", s.album_id) },
         artist: if s.owner.is_empty() { String::new() } else { format!("youtube:channel:{}", s.owner) },
         ..Default::default()
     }

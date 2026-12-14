@@ -42,6 +42,8 @@ pub struct Song {
     pub by: String,
     /// The page of the artist or of the uploader (a channel id, "UC…"), when it is known.
     pub owner: String,
+    /// The album's browse id ("MPREb_…"), when it is known.
+    pub album_id: String,
 }
 
 /// An album, a single or an EP on an artist's page.
@@ -243,21 +245,34 @@ pub fn search_songs(v: &Value) -> Vec<Song> {
             }
             let mut song = song_from(id, &first_str(it, "musicVideoType"), cols.first().map(|c| runs_text(c)).unwrap_or_default(), &by, &it["thumbnail"]["musicThumbnailRenderer"]["thumbnail"]["thumbnails"])?;
             song.owner = cols.get(1).map(|c| owner_of(c)).unwrap_or_default();
+            if song.owner.is_empty() {
+                song.owner = browse_of(&it["menu"], &["MUSIC_PAGE_TYPE_ARTIST", "MUSIC_PAGE_TYPE_USER_CHANNEL"]);
+            }
+            let aid = cols.get(1).map(|c| browse_of(c, &["MUSIC_PAGE_TYPE_ALBUM"])).unwrap_or_default();
+            let aid = if aid.is_empty() { browse_of(&it["menu"], &["MUSIC_PAGE_TYPE_ALBUM"]) } else { aid };
+            if aid.starts_with("MPREb_") {
+                song.album_id = aid;
+            }
             Some(song)
         })
         .collect()
 }
 
-/// The channel id of the artist or the uploader that a text links to (its first such link).
-fn owner_of(text: &Value) -> String {
-    runs(text)
-        .iter()
-        .find_map(|r| {
-            let b = &r["navigationEndpoint"]["browseEndpoint"];
+/// The first `browseId` inside `v` whose `pageType` is one of `kinds`.
+fn browse_of(v: &Value, kinds: &[&str]) -> String {
+    let mut eps = Vec::new();
+    find_all(v, "browseEndpoint", &mut eps);
+    eps.into_iter()
+        .find_map(|b| {
             let kind = b["browseEndpointContextSupportedConfigs"]["browseEndpointContextMusicConfig"]["pageType"].as_str().unwrap_or("");
-            (kind == "MUSIC_PAGE_TYPE_ARTIST" || kind == "MUSIC_PAGE_TYPE_USER_CHANNEL").then(|| b["browseId"].as_str().unwrap_or("").to_string())
+            kinds.contains(&kind).then(|| b["browseId"].as_str().unwrap_or("").to_string()).filter(|id| !id.is_empty())
         })
         .unwrap_or_default()
+}
+
+/// The channel id of the artist or the uploader that a text links to (its first such link).
+fn owner_of(text: &Value) -> String {
+    browse_of(text, &["MUSIC_PAGE_TYPE_ARTIST", "MUSIC_PAGE_TYPE_USER_CHANNEL"])
 }
 
 /// The cards of a shelf of a page: videos, and albums or singles.
@@ -271,6 +286,9 @@ fn shelf_cards(shelf: &Value) -> (Vec<Song>, Vec<Release>) {
         if let Some(id) = nav["watchEndpoint"]["videoId"].as_str() {
             if let Some(mut song) = song_from(id.to_string(), &first_str(nav, "musicVideoType"), title, &groups(&it["subtitle"]), thumbs) {
                 song.owner = owner_of(&it["subtitle"]);
+                if song.owner.is_empty() {
+                    song.owner = owner_of(&it["menu"]);
+                }
                 videos.push(song);
             }
         } else if first_str(nav, "pageType") == "MUSIC_PAGE_TYPE_ALBUM" {
@@ -654,5 +672,31 @@ mod tests {
         let v = next_song(&fixture("next_video.json"), "upload00001").unwrap();
         assert_eq!((v.artist.as_str(), v.by.as_str(), v.secs, v.video), ("Bicep", "Uploader 1", 241, true));
         assert!(v.title.ends_with("(SF EDIT)") && v.album.is_empty());
+    }
+
+    #[test]
+    fn owner_from_menu_and_album_id() {
+        let item = json!({
+            "musicResponsiveListItemRenderer": {
+                "playlistItemData": {"videoId": "abc12345678"},
+                "flexColumns": [
+                    {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Track One", "navigationEndpoint": {"watchEndpoint": {"videoId": "abc12345678", "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": "MUSIC_VIDEO_TYPE_ATV"}}}}}]}}},
+                    {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [
+                        {"text": "Artist Name"},
+                        {"text": " • "},
+                        {"text": "Album Name", "navigationEndpoint": {"browseEndpoint": {"browseId": "MPREb_test12345", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ALBUM"}}}}},
+                        {"text": " • "},
+                        {"text": "3:10"}
+                    ]}}}
+                ],
+                "menu": {"menuRenderer": {"items": [
+                    {"menuNavigationItemRenderer": {"navigationEndpoint": {"browseEndpoint": {"browseId": "UC0000000000000000000042", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}}
+                ]}}
+            }
+        });
+        let songs = search_songs(&item);
+        assert_eq!(songs.len(), 1);
+        assert_eq!(songs[0].owner, "UC0000000000000000000042");
+        assert_eq!(songs[0].album_id, "MPREb_test12345");
     }
 }

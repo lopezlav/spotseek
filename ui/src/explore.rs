@@ -77,6 +77,8 @@ pub struct Song {
     pub secs: u32,
     /// The album (its uri), so the player can open it.
     pub album: String,
+    /// The artist or channel (its uri), so the player can open it.
+    pub artist_uri: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]

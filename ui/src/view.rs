@@ -1346,7 +1346,7 @@ fn detail_panel(s: &State, key: &str, d: &Detail, width: f32) -> El {
         .child(row().px(8.0).py(3.0).fill(if d.bad { red() } else { yellow() })
             .child(text(d.status.clone()).font(mono(11.0, 600.0)).color(ink())));
 
-    let mut links = row().key("links").gap(22.0);
+    let mut links = row().key("links").gap(22.0).center_y();
     if !d.path.is_empty() && !d.path.starts_with("demo://") && !d.preview {
         let p = d.path.clone();
         links = links.child(text(l.t("SHOW IN FOLDER ↗", "MOSTRAR EN LA CARPETA ↗")).key("reveal").font(mono(12.0, 600.0)).color(paper()).cursor(Cursor::Pointer).role("link")
@@ -1571,8 +1571,24 @@ fn player(s: &State, path: &str, spotify: f64, width: f32) -> El {
     r
 }
 
-/// Shows the file in Finder / Explorer.
-/// DELETE for a downloaded file, in two steps: the word, then the question with YES and NO.
+/// A small trash can icon for deleting a downloaded file.
+fn trash_icon(size: f32, color: Color) -> El {
+    let s = size;
+    let pt = |x: f32, y: f32| [s * x, s * y];
+    let shape = Shape::new()
+        // Handle on top of the lid.
+        .stroke(vec![pt(0.37, 0.24), pt(0.37, 0.13), pt(0.63, 0.13), pt(0.63, 0.24)], 1.5, color)
+        // Lid bar.
+        .stroke(vec![pt(0.15, 0.25), pt(0.85, 0.25)], 1.6, color)
+        // Tapered bin body.
+        .stroke(vec![pt(0.24, 0.26), pt(0.29, 0.87), pt(0.71, 0.87), pt(0.76, 0.26)], 1.5, color)
+        // Two inner slats.
+        .stroke(vec![pt(0.42, 0.42), pt(0.435, 0.72)], 1.4, color)
+        .stroke(vec![pt(0.58, 0.42), pt(0.565, 0.72)], 1.4, color);
+    canvas(shape).size(s, s).inert()
+}
+
+/// DELETE for a downloaded file, in two steps: a trash icon, then the question with YES and NO.
 /// `dark`: it is on an ink band. `short`: there is little room (a row of a list).
 pub(super) fn delete_control(s: &State, key: &str, path: &str, dark: bool, short: bool) -> El {
     let l = s.lang;
@@ -1597,9 +1613,15 @@ pub(super) fn delete_control(s: &State, key: &str, path: &str, dark: bool, short
             .child(small(format!("{key}-yes"), yes, l.t("Yes, delete the file", "Sí, borrar el archivo"), red(), paper()).on_press(move |s: &mut State| s.delete_file(&p)))
             .child(small(format!("{key}-no"), no, l.t("No, keep the file", "No, dejar el archivo"), Color::TRANSPARENT, fg).on_press(|s: &mut State| s.confirm_delete = None));
     }
-    text(l.t("DELETE", "BORRAR")).key(key.to_string()).font(mono(12.0, if short { 600.0 } else { 700.0 })).color(if short && !dark { muted() } else { fg }).cursor(Cursor::Pointer).role("button")
+    let mut b = row().key(key.to_string()).size(30.0, 30.0).center().cursor(Cursor::Pointer).role("button")
         .label(l.t("Delete the file", "Borrar el archivo"))
+        .hover(red())
         .on_press(move |s: &mut State| s.ask_delete(&p))
+        .child(trash_icon(15.0, fg));
+    if !dark {
+        b = b.border(2.0, ink().alpha(0.3));
+    }
+    b
 }
 
 fn delete_question(l: Lang, short: bool) -> &'static str {
@@ -1620,7 +1642,7 @@ pub(super) fn delete_w(s: &State, path: &str, short: bool) -> f32 {
         let (yes, no) = delete_words(l);
         return mono_w(delete_question(l, short), 12.0) + 8.0 * 2.0 + mono_w(yes, 11.0) + mono_w(no, 11.0) + 16.0 * 2.0;
     }
-    mono_w(l.t("DELETE", "BORRAR"), 12.0)
+    30.0
 }
 
 pub fn reveal(path: &str) {

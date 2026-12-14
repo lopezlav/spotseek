@@ -523,7 +523,7 @@ fn scene_explore_player(s: &mut State) {
     scene_explore_album(s);
     s.explore.highlight.clear();
     let page = explore_page("album");
-    let song = |i: usize, path: &str| explore::Song { path: path.into(), title: page.tracks[i].title.clone(), artist: page.tracks[i].subtitle.clone(), secs: page.tracks[i].secs, album: page.uri.clone(), ..Default::default() };
+    let song = |i: usize, path: &str| explore::Song { path: path.into(), title: page.tracks[i].title.clone(), artist: page.tracks[i].subtitle.clone(), secs: page.tracks[i].secs, album: page.uri.clone(), artist_uri: page.tracks[i].artist.clone(), ..Default::default() };
     s.explore.cue(std::sync::Arc::new(vec![song(0, "demo://ram-1"), song(1, "demo://ram-2"), song(3, "demo://ram-4")]), 1);
     s.media.fake_wave("demo://ram-2", 322.0, 7);
     s.media.fake_levels(5);
