@@ -41,6 +41,7 @@ const HELP: &str = "spotseek-backend --cli <spotify-url> -o <dir> [options]
   --manual           with --events: wait for {\"pick\":{\"i\":N,\"id\":K}} for each track
   --no-fallback      do not use YouTube Music
   --skip-soulseek    no Soulseek account: YouTube Music only
+  --youtube-only     download only from YouTube (YouTube Music official songs first)
   --user NAME        Soulseek user name (else the one in sockseek.conf)
   --pass-stdin       read the Soulseek password from the first stdin line
   --cover-out FILE   with --events: save the collection cover there
@@ -63,6 +64,7 @@ struct Args {
     manual: bool,
     no_fallback: bool,
     skip_soulseek: bool,
+    youtube_only: bool,
     user: String,
     pass_stdin: bool,
     cover_out: String,
@@ -91,6 +93,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "manual" => a.manual = true,
             "no-fallback" => a.no_fallback = true,
             "skip-soulseek" => a.skip_soulseek = true,
+            "youtube-only" => a.youtube_only = true,
             "user" => a.user = value("--user")?,
             "pass-stdin" => a.pass_stdin = true,
             "cover-out" => a.cover_out = value("--cover-out")?,
@@ -314,7 +317,7 @@ async fn run(args: Args) -> i32 {
         }
     });
     let pass = if pass_stdin { pass_rx.recv().unwrap_or_default() } else { String::new() };
-    let account = if args.skip_soulseek {
+    let account = if args.skip_soulseek || args.youtube_only {
         None
     } else if !args.user.is_empty() && !pass.is_empty() {
         Some((args.user.clone(), pass))
@@ -335,7 +338,8 @@ async fn run(args: Args) -> i32 {
         input: args.url,
         out_dir: PathBuf::from(args.out),
         bitrate: args.bitrate,
-        fallback: !args.no_fallback,
+        fallback: !args.no_fallback || args.youtube_only,
+        youtube_only: args.youtube_only,
         account,
         server: std::env::var("SPOTSEEK_SLSK_SERVER").unwrap_or_else(|_| slsk::SERVER.to_string()),
         manual: args.manual && args.events,
@@ -373,7 +377,8 @@ mod tests {
         let a = parse_args(&s(&["--cli", "https://open.spotify.com/track/x", "-o", "/out", "--bitrate", "256", "--events", "--user", "me", "--pass-stdin", "--ask", "--cover-out", "/c.jpg", "--manual"])).unwrap();
         assert_eq!(a.url, "https://open.spotify.com/track/x");
         assert_eq!((a.out.as_str(), a.bitrate, a.user.as_str(), a.cover_out.as_str()), ("/out", 256, "me", "/c.jpg"));
-        assert!(a.events && a.pass_stdin && a.ask && a.manual && !a.no_fallback);
+        assert!(a.events && a.pass_stdin && a.ask && a.manual && !a.no_fallback && !a.youtube_only);
+        assert!(parse_args(&s(&["--cli", "https://open.spotify.com/track/x", "-o", "/out", "--youtube-only"])).unwrap().youtube_only);
         assert!(parse_args(&s(&["--cli", "--check-login", "--user", "x"])).unwrap().check_login);
         assert!(parse_args(&s(&["--bitrate", "999"])).is_err());
         assert!(parse_args(&s(&["--what"])).is_err());

@@ -36,7 +36,7 @@ pub(super) fn explore(s: &State, size: [f32; 2]) -> El {
     let e = &s.explore;
     let cur = e.current().to_string();
     // BACK is at the left, next to the tabs (the tabs stay where they are when it shows).
-    let mut top = row().key("ex-top").w_full().gap(if v { 14.0 } else { 22.0 }).center_y().child(tabs(s));
+    let mut top = row().key("ex-top").w_full().gaps(8.0, if v { 14.0 } else { 22.0 }).center_y().flex_wrap().child(tabs(s));
     if e.stack.len() > 1 {
         top = top.child(link_text("ex-back", l.t("← BACK", "← VOLVER")).on_press(|s: &mut State| {
             s.explore.back();
@@ -45,6 +45,10 @@ pub(super) fn explore(s: &State, size: [f32; 2]) -> El {
             top = top.child(link_text("ex-home", l.t("START", "INICIO")).on_press(|s: &mut State| s.explore.home()));
         }
     }
+    if !v {
+        top = top.child(el().grow(1.0));
+    }
+    top = top.child(youtube_only_toggle(s, "yt-only-explore", v));
     // The big word shrinks to a band: the paste screen's headline melts into it.
     let head_h = if size[1] < 640.0 { 0.0 } else if v { ((size[0] - pad * 2.0) / 5.2).clamp(46.0, 96.0) } else { 104.0 };
     let field = text_input(&e.query, mono(if tight(size) { 16.0 } else { 20.0 }, 500.0)).key("ex-query").single_line().w_full().caret(ink(), red().alpha(0.25))

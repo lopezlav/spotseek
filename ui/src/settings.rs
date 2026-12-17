@@ -23,6 +23,8 @@ pub struct Settings {
     pub skip_update: String,
     /// Explore's search also asks YouTube Music.
     pub explore_youtube: bool,
+    /// Download only from YouTube (preferring official YouTube Music tracks) instead of Soulseek.
+    pub youtube_only: bool,
 }
 
 pub fn home() -> PathBuf {
@@ -41,6 +43,7 @@ impl Default for Settings {
             hover_play: false,
             skip_update: String::new(),
             explore_youtube: false,
+            youtube_only: false,
         }
     }
 }

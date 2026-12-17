@@ -577,7 +577,11 @@ fn track_from_node(v: &Value, album_fallback: &str) -> Option<crate::spotify::Tr
     if id.is_empty() || title.is_empty() {
         return None;
     }
-    let artist = arr(d, "artists.items").first().map(|a| st(a, "profile.name")).unwrap_or_default();
+    let artist = arr(d, "artists.items")
+        .first()
+        .or_else(|| arr(d, "firstArtist.items").first())
+        .map(|a| st(a, "profile.name"))
+        .unwrap_or_default();
     let album = {
         let a = st(d, "albumOfTrack.name");
         if a.is_empty() { album_fallback.to_string() } else { a }
@@ -1373,6 +1377,22 @@ mod tests {
         assert_eq!(a.artist, "Daft Punk");
         assert_eq!(a.tracks.len(), 4);
         assert!(a.tracks.iter().all(|t| t.album == "Random Access Memories"));
+
+        // getTrack puts the artist under firstArtist.items rather than artists.items.
+        let tr = collection_from_track(&json!({
+            "data": {
+                "trackUnion": {
+                    "uri": "spotify:track:abc123",
+                    "name": "One More Time",
+                    "duration": {"totalMilliseconds": 320000},
+                    "firstArtist": {"items": [{"profile": {"name": "Daft Punk"}}]},
+                    "albumOfTrack": {"name": "Discovery"}
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!((tr.kind.as_str(), tr.artist.as_str(), tr.name.as_str()), ("track", "Daft Punk", "One More Time"));
+        assert_eq!((tr.tracks[0].artist.as_str(), tr.tracks[0].album.as_str(), tr.tracks[0].duration), ("Daft Punk", "Discovery", 320));
 
         let e = rate_limit_err(Some(30));
         assert!(is_rate_limited_err(&e));

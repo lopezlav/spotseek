@@ -646,6 +646,17 @@ fn scene_explore_failed(s: &mut State) {
     s.explore.pages.insert(explore::HOME.into(), explore::Load::Failed("rate_limited".into()));
 }
 
+/// "Download from YouTube" mode enabled on Explore and Settings.
+fn scene_youtube_only(s: &mut State) {
+    scene_explore_album(s);
+    s.settings.youtube_only = true;
+}
+
+fn scene_settings_youtube_only(s: &mut State) {
+    scene_settings(s);
+    s.settings.youtube_only = true;
+}
+
 fn main() {
     rune::prewarm_gpu();
     let spec = AppSpec {
@@ -689,6 +700,8 @@ fn main() {
             ("explore-player", scene_explore_player),
             ("explore-loading", scene_explore_loading),
             ("explore-failed", scene_explore_failed),
+            ("youtube-only", scene_youtube_only),
+            ("settings-youtube-only", scene_settings_youtube_only),
             ("update", scene_update),
             ("updating", scene_updating),
             ("update-failed", scene_update_failed),

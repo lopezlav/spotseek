@@ -528,6 +528,12 @@ impl YtMusic {
         Ok(merge(list(songs), list(videos)))
     }
 
+    /// Official YouTube Music label songs only (`MUSIC_VIDEO_TYPE_ATV`, never user uploads or music videos).
+    pub async fn search_official_songs(&self, q: &str) -> Result<Vec<Song>> {
+        let v = self.post("search", json!({"query": q, "params": SONGS})).await?;
+        Ok(search_songs(&v).into_iter().filter(|s| !s.video).collect())
+    }
+
     /// The page of an artist or of a channel. YouTube Music shows at most 10 videos of a
     /// channel here; all its uploads are asked from yt-dlp (`explore.rs`).
     pub async fn channel(&self, id: &str) -> Result<Channel> {

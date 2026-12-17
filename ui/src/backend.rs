@@ -107,6 +107,8 @@ pub struct Request {
     pub ask: bool,
     /// No Soulseek account: YouTube Music only.
     pub skip_soulseek: bool,
+    /// User chose "Download from YouTube": YouTube Music / YouTube only, never Soulseek.
+    pub youtube_only: bool,
     /// The user picks the file for each track.
     pub manual: bool,
     /// Where the backend saves the cover image, or empty.
@@ -160,6 +162,9 @@ impl Run {
         }
         if req.skip_soulseek {
             cmd.arg("--skip-soulseek");
+        }
+        if req.youtube_only {
+            cmd.arg("--youtube-only");
         }
         if req.manual {
             cmd.arg("--manual");

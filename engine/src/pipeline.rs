@@ -26,6 +26,8 @@ pub struct Options {
     pub out_dir: PathBuf,
     pub bitrate: u32,
     pub fallback: bool,
+    /// Download only from YouTube (preferring official YouTube Music tracks) instead of Soulseek.
+    pub youtube_only: bool,
     /// The Soulseek account, or None for YouTube Music only.
     pub account: Option<(String, String)>,
     pub server: String,
@@ -176,7 +178,7 @@ async fn run_in(o: Options, emit: Emitter, mut controls: mpsc::UnboundedReceiver
     // A YouTube link is one video, or the songs of a YouTube Music album, each from its exact video: Soulseek is not used (and not signed in to).
     let from_youtube = ytmusic::video_id(&o.input).is_some() || ytmusic::album_id(&o.input).is_some();
     // Sign in to Soulseek while Spotify answers.
-    let login = o.account.clone().filter(|_| !from_youtube).map(|(u, p)| {
+    let login = o.account.clone().filter(|_| !from_youtube && !o.youtube_only).map(|(u, p)| {
         let server = o.server.clone();
         tokio::spawn(async move { Client::connect(&server, &u, &p).await })
     });
@@ -275,7 +277,9 @@ async fn run_in(o: Options, emit: Emitter, mut controls: mpsc::UnboundedReceiver
     match login {
         None => {
             session.never.store(true, Ordering::SeqCst);
-            if !from_youtube {
+            if o.youtube_only && !from_youtube {
+                note("youtube_only", "info", "", "Download from YouTube: using YouTube Music".into());
+            } else if !from_youtube {
                 note("no_account", "warn", "", "No Soulseek account: using YouTube Music".into());
             }
         }
@@ -306,7 +310,7 @@ async fn run_in(o: Options, emit: Emitter, mut controls: mpsc::UnboundedReceiver
     let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let ctx = Arc::new(Ctx {
         tools: Tools { ffmpeg: o.ffmpeg.clone() },
-        yt: YtDlp { bin: o.ytdlp.clone() },
+        yt: YtDlp::new(o.ytdlp.clone()),
         downloads: Semaphore::new(o.parallel.max(1)),
         converts: Semaphore::new((cpus / 2).clamp(2, 6)),
         youtube: Semaphore::new(2.min(o.parallel.max(1))),
@@ -481,7 +485,7 @@ async fn track_job(ctx: Arc<Ctx>, i: usize, t: Track, mut picks: mpsc::Unbounded
     let end = match end {
         Some(e) => e,
         None if ctx.stop.is_cancelled() => End::Stopped,
-        None if ctx.o.fallback || !t.yt.is_empty() => youtube(&ctx, i, &t).await,
+        None if ctx.o.fallback || ctx.o.youtube_only || !t.yt.is_empty() => youtube(&ctx, i, &t).await,
         None => End::Missing,
     };
     // Its file is settled: folders looked at later do not look for it.
@@ -954,7 +958,7 @@ async fn youtube(ctx: &Arc<Ctx>, i: usize, t: &Track) -> End {
     };
     let best = if !t.yt.is_empty() {
         // The user chose this video.
-        crate::youtube::Candidate { title: t.title.clone(), artist: t.artist.clone(), album: t.album.clone(), duration: t.duration, id: t.yt.clone(), url: format!("https://www.youtube.com/watch?v={}", t.yt), score: 0.0 }
+        crate::youtube::Candidate { title: t.title.clone(), artist: t.artist.clone(), album: t.album.clone(), duration: t.duration, id: t.yt.clone(), url: format!("https://www.youtube.com/watch?v={}", t.yt), score: 0.0, official_music: false }
     } else {
         ctx.emit.emit(Event { source: "youtube".into(), ..Event::track(i, "yt_search") });
         let found = tokio::select! {
@@ -974,7 +978,8 @@ async fn youtube(ctx: &Arc<Ctx>, i: usize, t: &Track) -> End {
             }
         }
     };
-    ctx.emit.emit(Event { source: "youtube".into(), peer: "YouTube Music".into(), url: best.url.clone(), ..Event::track(i, "yt_download") });
+    let peer = if best.official_music || !t.yt.is_empty() { "YouTube Music" } else { "YouTube" };
+    ctx.emit.emit(Event { source: "youtube".into(), peer: peer.into(), url: best.url.clone(), ..Event::track(i, "yt_download") });
     let dir = ctx.work.join("youtube");
     let name = i.to_string();
     let got = tokio::select! {
@@ -984,8 +989,8 @@ async fn youtube(ctx: &Arc<Ctx>, i: usize, t: &Track) -> End {
     match got {
         Ok(path) => {
             let total = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            ctx.emit.emit(Event { source: "youtube".into(), peer: "YouTube Music".into(), url: best.url.clone(), total, ..Event::track(i, "done") });
-            ctx.note("yt_done", "good", Some(i), "", "", 0, 0, format!("{} - {}: downloaded from YouTube Music", t.artist, t.title));
+            ctx.emit.emit(Event { source: "youtube".into(), peer: peer.into(), url: best.url.clone(), total, ..Event::track(i, "done") });
+            ctx.note("yt_done", "good", Some(i), "", "", 0, 0, format!("{} - {}: downloaded from {peer}", t.artist, t.title));
             finish(ctx, i, t, &path).await
         }
         Err(e) => {

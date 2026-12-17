@@ -61,6 +61,7 @@ pub fn word(l: Lang, code: &str, title: &str, peer: &str, message: &str, count: 
     match code {
         "signed_in" => l.t("Signed in to Soulseek.", "Sesión iniciada en Soulseek.").into(),
         "no_account" => l.t("No Soulseek account: every song comes from YouTube Music, which is slower.", "Sin cuenta de Soulseek: todas las canciones vienen de YouTube Music, que es más lento.").into(),
+        "youtube_only" => l.t("Download from YouTube is on: downloading official YouTube Music tracks (YouTube fallback).", "Descargar de YouTube está activado: descargando canciones oficiales de YouTube Music (y YouTube si falta).").into(),
         "login_failed" => {
             if message == "INVALIDPASS" {
                 l.t("Soulseek did not accept the password, or the name is taken. Check your account in SETTINGS.", "Soulseek no aceptó la contraseña, o el nombre ya existe. Revisá tu cuenta en AJUSTES.").into()
@@ -245,7 +246,7 @@ mod tests {
     #[test]
     fn every_code_has_words_in_both_languages() {
         for code in [
-            "signed_in", "no_account", "login_failed", "offline", "reconnecting", "reconnected", "search_limit", "found", "no_files", "queued", "peer_failed", "gave_up",
+            "signed_in", "no_account", "youtube_only", "login_failed", "offline", "reconnecting", "reconnected", "search_limit", "found", "no_files", "queued", "peer_failed", "gave_up",
             "downloaded", "yt_done", "yt_no_match", "yt_blocked", "yt_failed", "missing", "convert_failed", "stopping", "found_free", "browsed", "memory",
         ] {
             for l in [Lang::En, Lang::Es] {

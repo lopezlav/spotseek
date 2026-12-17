@@ -499,6 +499,14 @@ impl State {
         self.explore.set_youtube(on);
     }
 
+    /// Download only from YouTube (preferring official YouTube Music tracks) instead of Soulseek.
+    pub fn set_youtube_only(&mut self, on: bool) {
+        self.settings.youtube_only = on;
+        if self.persist {
+            self.settings.save();
+        }
+    }
+
     /// DELETE on a downloaded song: the first step. Nothing is deleted before YES.
     pub fn ask_delete(&mut self, path: &str) {
         self.delete_error = None;
@@ -780,11 +788,12 @@ impl State {
         let Some(handle) = self.handle.clone() else { return };
         let id = self.run_id;
         let stamp = session_id();
+        let youtube_only = self.settings.youtube_only;
         let req = backend::Request {
             url: self.running_link.clone(),
             dir: self.settings.dir.clone(),
             bitrate: self.settings.bitrate.clone(),
-            fallback: self.settings.fallback,
+            fallback: self.settings.fallback || youtube_only,
             user: match &self.account {
                 Account::App(u, _) => u.clone(),
                 _ => String::new(),
@@ -794,8 +803,9 @@ impl State {
                 _ => String::new(),
             },
             ask: true,
-            skip_soulseek: self.account == Account::None,
-            manual: self.settings.manual,
+            skip_soulseek: self.account == Account::None && !youtube_only,
+            youtube_only,
+            manual: self.settings.manual && !youtube_only,
             cover_out: if self.persist && self.cover.is_empty() { config_dir().join("covers").join(format!("{}.jpg", self.session_id)).to_string_lossy().into_owned() } else { String::new() },
             log: self.persist.then(|| config_dir().join("logs").join(format!("{stamp}.log"))),
         };
@@ -1322,7 +1332,7 @@ impl State {
     }
 
     pub fn ask_login_at_launch(&mut self) {
-        if self.persist && self.account == Account::None {
+        if self.persist && self.account == Account::None && !self.settings.youtube_only {
             self.login_open = true;
             self.login_user.focused = true;
         }
@@ -2367,5 +2377,18 @@ mod tests {
         s.apply(ev(r#"{"ev":"track","i":0,"state":"done","cand":1}"#));
         s.apply(ev(r#"{"ev":"file","i":0,"path":"/out/A - One.mp3"}"#));
         assert_eq!(s.media.position("/out/A - One.mp3"), Some(61.0));
+    }
+
+    #[test]
+    fn youtube_only_mode_skips_login_prompt() {
+        let mut s = State::new(None);
+        s.persist = true;
+        s.account = Account::None;
+        s.settings.youtube_only = true;
+        s.ask_login_at_launch();
+        assert!(!s.login_open, "no Soulseek login popup when Download from YouTube is enabled");
+        s.settings.youtube_only = false;
+        s.ask_login_at_launch();
+        assert!(s.login_open);
     }
 }

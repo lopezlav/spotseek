@@ -195,7 +195,7 @@ fn idle(s: &State, size: [f32; 2]) -> El {
     } else {
         format!("{} {} {}", l.t("PASTE WITH", "PEGÁ CON"), l.paste_keys(), l.t("ANYWHERE · PLAYLIST, ALBUM OR TRACK", "EN CUALQUIER LADO · PLAYLIST, ÁLBUM O CANCIÓN"))
     };
-    let no_account = s.account == Account::None;
+    let no_account = s.account == Account::None && !s.settings.youtube_only;
     let hint_color = if has_text && !ok { red() } else { muted() };
     let place = text(format!("{} · MP3 {}", s.settings.short_dir(), s.settings.bitrate)).key("where").font(mono(14.0, 500.0)).color(ink())
         .cursor(Cursor::Pointer).on_press(|s: &mut State| s.settings_open = true);
@@ -206,15 +206,24 @@ fn idle(s: &State, size: [f32; 2]) -> El {
     let settings = row().key("open-settings-row").gap(if v && !no_account { 0.0 } else { 10.0 }).center_y()
         .child(if no_account { ping("settings-ping") } else { el().key("settings-ping") })
         .child(link_text("open-settings", l.t("SETTINGS", "AJUSTES")).on_press(|s: &mut State| s.settings_open = true));
+    let yt_toggle = youtube_only_toggle(s, "yt-only-paste", tight(size));
     let footer = if v {
         // The same things, on as many lines as they need.
+        let mut r = row().w_full().gaps(12.0, 18.0).center_y().flex_wrap().child(yt_toggle);
+        if !s.settings.youtube_only {
+            r = r.child(pick_toggle(s));
+        }
         col().w_full().gap(12.0)
             .child(place.truncate().w_full())
-            .child(row().w_full().gaps(12.0, 22.0).center_y().flex_wrap().child(pick_toggle(s)).child(history).child(settings))
+            .child(r.child(history).child(settings))
     } else {
+        let mut r = row().gap(24.0).center_y().child(yt_toggle);
+        if !s.settings.youtube_only {
+            r = r.child(pick_toggle(s));
+        }
         row().w_full().h(40.0).center_y().justify_between()
             .child(place)
-            .child(row().gap(28.0).center_y().child(pick_toggle(s)).child(history).child(settings))
+            .child(r.child(history).child(settings))
     };
     // Without an account everything comes from YouTube Music: say so, and offer to sign in.
     let account_note = if no_account {
@@ -315,6 +324,22 @@ fn update_banner(s: &State, size: [f32; 2]) -> El {
 }
 
 /// AUTO / MANUAL: who picks the Soulseek file for each song.
+/// One-click toggle: download only from YouTube (official YouTube Music tracks first, skips Soulseek).
+pub(super) fn youtube_only_toggle(s: &State, key: &str, compact: bool) -> El {
+    let l = s.lang;
+    let on = s.settings.youtube_only;
+    let label = if compact {
+        l.t("FROM YOUTUBE", "DE YOUTUBE")
+    } else {
+        l.t("DOWNLOAD FROM YOUTUBE", "DESCARGAR DE YOUTUBE")
+    };
+    row().key(key).h(26.0).gap(8.0).center_y().cursor(Cursor::Pointer).role("checkbox").label(l.t("Download from YouTube", "Descargar de YouTube"))
+        .on_press(move |s: &mut State| s.set_youtube_only(!on))
+        .child(row().size(16.0, 16.0).center().border(2.0, if on { red() } else { ink() }).fill(if on { red() } else { Color::TRANSPARENT })
+            .child(text(if on { "✓" } else { "" }).font(mono(11.0, 700.0)).color(paper())))
+        .child(text(label).font(mono(12.0, 700.0)).color(if on { red() } else { ink() }))
+}
+
 fn pick_toggle(s: &State) -> El {
     let l = s.lang;
     let part = |key: &str, label: &str, on: bool, manual: bool| {
@@ -485,7 +510,7 @@ fn working(s: &State, size: [f32; 2]) -> El {
                 .child(button("retry", l.t("TRY AGAIN", "PROBÁ DE NUEVO"), true).on_press(|s: &mut State| s.start()))
                 .child(button("new-link", l.t("NEW DOWNLOAD", "NUEVA DESCARGA"), false).on_press(|s: &mut State| s.new_link()))));
     } else {
-        if s.login_problem || s.account == Account::None {
+        if s.login_problem || (s.account == Account::None && !s.settings.youtube_only) {
             below = below.child(account_banner(s, size));
         }
         if s.soulseek_down {
@@ -1900,16 +1925,17 @@ fn settings_panel(s: &State, size: [f32; 2]) -> El {
     for (k, name) in [("auto", l.t("SYSTEM", "SISTEMA")), ("en", "ENGLISH"), ("es", "ESPAÑOL")] {
         lang = lang.child(choice(format!("lang-{k}"), name, s.settings.lang == k).on_press(move |s: &mut State| s.set_lang(k)));
     }
+    let yt_only = s.settings.youtube_only;
     let fb = s.settings.fallback;
     let pair = |a: El, b: El| if stack { col().w_full().gap(12.0).child(a).child(b) } else { row().w_full().gap(28.0).child(a).child(b) };
     let hover_label = text(l.t("PLAY A SONG WHEN THE MOUSE PASSES OVER IT", "SONAR UNA CANCIÓN CUANDO PASÁS EL MOUSE")).font(mono(14.0, 600.0)).color(ink());
     let files_auto = choice("files-auto".into(), l.t("THE BEST ONE, BY ITSELF", "EL MEJOR, SOLO"), !s.settings.manual).on_press(|s: &mut State| s.settings.manual = false);
     let files_manual = choice("files-manual".into(), l.t("I PICK FOR EACH SONG", "ELIJO YO EN CADA CANCIÓN"), s.settings.manual).on_press(|s: &mut State| s.settings.manual = true);
-    let panel = col().gap(12.0)
+    let mut panel = col().gap(12.0)
         .child(text(l.t("SETTINGS", "AJUSTES")).font(display(if stack { 40.0 } else { 54.0 })).color(ink()))
         .child(row().key("account-title").gap(10.0).center_y()
             .child(label(l.t("SOULSEEK ACCOUNT", "CUENTA DE SOULSEEK")))
-            .child(if s.account == Account::None { ping("account-ping") } else { el().key("account-ping") }))
+            .child(if s.account == Account::None && !yt_only { ping("account-ping") } else { el().key("account-ping") }))
         .child(login_form(s, stack))
         .child(label(l.t("DOWNLOAD FOLDER", "CARPETA DE DESCARGAS")))
         .child(row().w_full().gap(10.0)
@@ -1926,13 +1952,27 @@ fn settings_panel(s: &State, size: [f32; 2]) -> El {
             col().gap(8.0).child(label(l.t("MP3 QUALITY (KBPS)", "CALIDAD DEL MP3 (KBPS)"))).child(quality),
             col().gap(8.0).child(label(l.t("LANGUAGE", "IDIOMA"))).child(lang),
         ))
-        .child(label(l.t("WHICH FILE TO DOWNLOAD", "QUÉ ARCHIVO DESCARGAR")))
-        .child(if stack { col().w_full().gap(0.0).child(files_auto).child(files_manual) } else { row().gap(0.0).child(files_auto).child(files_manual) })
-        .child(label(l.t("WHEN SOULSEEK CANNOT FIND A TRACK", "SI SOULSEEK NO ENCUENTRA UNA CANCIÓN")))
-        .child(row().key("fallback").gap(10.0).center_y().cursor(Cursor::Pointer).on_press(|s: &mut State| s.settings.fallback = !s.settings.fallback)
-            .child(row().size(22.0, 22.0).center().border(2.0, ink()).fill(if fb { ink() } else { Color::TRANSPARENT })
-                .child(text(if fb { "✓" } else { "" }).font(mono(13.0, 600.0)).color(paper())))
-            .child(text(l.t("TRY YOUTUBE MUSIC", "PROBAR CON YOUTUBE MUSIC")).font(mono(14.0, 600.0)).color(ink())))
+        .child(label(l.t("DOWNLOAD SOURCE", "ORIGEN DE DESCARGA")))
+        .child(col().gap(6.0)
+            .child(row().key("youtube-only").gap(10.0).center_y().cursor(Cursor::Pointer).on_press(|s: &mut State| s.settings.youtube_only = !s.settings.youtube_only)
+                .child(row().size(22.0, 22.0).center().border(2.0, if yt_only { red() } else { ink() }).fill(if yt_only { red() } else { Color::TRANSPARENT })
+                    .child(text(if yt_only { "✓" } else { "" }).font(mono(13.0, 600.0)).color(paper())))
+                .child(text(l.t("DOWNLOAD FROM YOUTUBE", "DESCARGAR DE YOUTUBE")).font(mono(14.0, 700.0)).color(if yt_only { red() } else { ink() })))
+            .child(text(l.t(
+                "ONLY YOUTUBE (YOUTUBE MUSIC OFFICIAL TRACKS FIRST, SKIPS SOULSEEK)",
+                "SOLO YOUTUBE (PRIMERO CANCIONES OFICIALES DE YOUTUBE MUSIC, SIN SOULSEEK)",
+            )).font(mono(11.0, 500.0)).color(muted()).wrap()));
+    if !yt_only {
+        panel = panel
+            .child(label(l.t("WHICH FILE TO DOWNLOAD", "QUÉ ARCHIVO DESCARGAR")))
+            .child(if stack { col().w_full().gap(0.0).child(files_auto).child(files_manual) } else { row().gap(0.0).child(files_auto).child(files_manual) })
+            .child(label(l.t("WHEN SOULSEEK CANNOT FIND A TRACK", "SI SOULSEEK NO ENCUENTRA UNA CANCIÓN")))
+            .child(row().key("fallback").gap(10.0).center_y().cursor(Cursor::Pointer).on_press(|s: &mut State| s.settings.fallback = !s.settings.fallback)
+                .child(row().size(22.0, 22.0).center().border(2.0, ink()).fill(if fb { ink() } else { Color::TRANSPARENT })
+                    .child(text(if fb { "✓" } else { "" }).font(mono(13.0, 600.0)).color(paper())))
+                .child(text(l.t("TRY YOUTUBE MUSIC", "PROBAR CON YOUTUBE MUSIC")).font(mono(14.0, 600.0)).color(ink())));
+    }
+    let panel = panel
         .child(label(l.t("LISTENING", "ESCUCHAR")))
         .child(row().key("hover-play").gap(10.0).center_y().cursor(Cursor::Pointer).on_press(|s: &mut State| {
                 let on = !s.settings.hover_play;
