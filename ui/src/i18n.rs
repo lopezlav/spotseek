@@ -74,6 +74,12 @@ pub fn hint(lang: Lang, error: &str) -> Option<&'static str> {
     if error.contains("no such host") || error.contains("network is unreachable") || error.contains("dial tcp") {
         return Some(lang.t("Spotseek cannot reach the internet. Check your connection and try again.", "Spotseek no se puede conectar a internet. Revisá tu conexión y probá de nuevo."));
     }
+    if error.contains("HTTP 429") || error.contains("rate_limited") || error.contains("slow down") {
+        return Some(lang.t(
+            "Spotify asked to slow down (too many requests). Wait a minute and try again.",
+            "Spotify pidió ir más despacio (demasiadas consultas). Esperá un minuto y probá de nuevo.",
+        ));
+    }
     None
 }
 
@@ -88,5 +94,7 @@ mod tests {
         assert_eq!(Lang::Es.kind("album"), "ÁLBUM");
         assert_eq!(Lang::En.kind("playlist"), "PLAYLIST");
         assert!(hint(Lang::Es, "tls: failed to verify certificate: x509: certificate has expired or is not yet valid").unwrap().contains("reloj"));
+        assert!(hint(Lang::En, "spotify: https://open.spotify.com/embed/track/x returned HTTP 429").unwrap().contains("slow down"));
+        assert!(hint(Lang::Es, "rate_limited:30").unwrap().contains("despacio"));
     }
 }

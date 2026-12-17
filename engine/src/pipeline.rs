@@ -220,7 +220,8 @@ async fn run_in(o: Options, emit: Emitter, mut controls: mpsc::UnboundedReceiver
     } else {
         emit.emit(Event::phase("spotify"));
         emit.emit(Event::log("Reading Spotify metadata..."));
-        spotify::extract(&o.input).await.map_err(|e| anyhow!("spotify: {e}"))?
+        let explore_cache = o.state_dir.as_deref().map(|d| d.join("explore"));
+        spotify::extract_with_cache(&o.input, explore_cache.as_deref()).await.map_err(|e| anyhow!("spotify: {e}"))?
     };
     let mut tracks = coll.tracks.clone();
     if o.limit > 0 && tracks.len() > o.limit {

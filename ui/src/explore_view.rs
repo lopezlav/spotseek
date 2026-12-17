@@ -357,7 +357,15 @@ fn screen(s: &State, key: &str, size: [f32; 2]) -> El {
     }
     let page = match s.explore.page(key) {
         Some(Load::Ready(p)) => p,
-        other => return out.child(state_line(s, key, other, pad)),
+        other => {
+            out = out.child(state_line(s, key, other, pad));
+            if matches!(other, Some(Load::Failed(_)))
+                && let Some(yt) = youtube_section(s, key, None, size, true, true, 0)
+            {
+                out = out.child(yt);
+            }
+            return out;
+        }
     };
     if key.starts_with("search:") {
         return search_results(s, key, page, size, out);
@@ -400,12 +408,23 @@ fn shelf_name(l: Lang, sec: &Section, page: &Page) -> String {
     t.to_string()
 }
 
+/// True when the backend error is an HTTP 429 rate-limit from Spotify.
+fn is_rate_limited(err: &str) -> bool {
+    err == "rate_limited" || err.starts_with("rate_limited:") || err.contains("HTTP 429") || err.contains("slow down")
+}
+
+/// Optional wait time (seconds) carried by `rate_limited:<secs>`.
+fn rate_limit_secs(err: &str) -> Option<u64> {
+    err.strip_prefix("rate_limited:").and_then(|s| s.parse::<u64>().ok()).filter(|&s| s >= 15)
+}
+
 /// LOADING, or what went wrong with TRY AGAIN.
 fn state_line(s: &State, key: &str, load: Option<&Load>, pad: f32) -> El {
     let l = s.lang;
     // What cannot show is said in words: a profile, a link of another kind, a thing that is
     // private or gone. Only a failed request has TRY AGAIN.
     let kind = key.split(':').nth(1).unwrap_or("");
+    let mut rate_limited = false;
     let (msg, failed, gone) = match load {
         Some(Load::Failed(e)) if e == "profile" => (l.t("PROFILES ARE NOT IN SPOTSEEK YET. PASTE THE LINK OF ONE OF THEIR PLAYLISTS.", "LOS PERFILES TODAVÍA NO ESTÁN EN SPOTSEEK. PEGÁ EL LINK DE UNA DE SUS PLAYLISTS.").to_string(), false, true),
         Some(Load::Failed(e)) if e == "link" => (
@@ -426,12 +445,32 @@ fn state_line(s: &State, key: &str, load: Option<&Load>, pad: f32) -> El {
             false,
             true,
         ),
+        Some(Load::Failed(e)) if !key.starts_with("youtube:") && is_rate_limited(e) => {
+            rate_limited = true;
+            let text = match rate_limit_secs(e) {
+                Some(secs) => match l {
+                    Lang::En => format!("SPOTIFY ASKED TO SLOW DOWN (TOO MANY REQUESTS). WAIT ABOUT {secs}S AND TRY AGAIN."),
+                    Lang::Es => format!("SPOTIFY PIDIÓ IR MÁS DESPACIO (DEMASIADAS CONSULTAS). ESPERÁ UNOS {secs}S Y PROBÁ DE NUEVO."),
+                },
+                None => l.t(
+                    "SPOTIFY ASKED TO SLOW DOWN (TOO MANY REQUESTS). WAIT A MINUTE AND TRY AGAIN.",
+                    "SPOTIFY PIDIÓ IR MÁS DESPACIO (DEMASIADAS CONSULTAS). ESPERÁ UN MINUTO Y PROBÁ DE NUEVO.",
+                ).to_string(),
+            };
+            (text, true, false)
+        }
         Some(Load::Failed(e)) if key.starts_with("youtube:") => (format!("{} {}", l.t("YOUTUBE MUSIC DID NOT ANSWER:", "YOUTUBE MUSIC NO RESPONDIÓ:"), e.to_uppercase()), true, false),
         Some(Load::Failed(e)) => (format!("{} {}", l.t("SPOTIFY DID NOT ANSWER:", "SPOTIFY NO RESPONDIÓ:"), e.to_uppercase()), true, false),
         _ => (l.t("LOADING…", "CARGANDO…").to_string(), false, false),
     };
     let mut r = col().key(format!("ex-state-{key}")).w_full().px(pad).gap(14.0)
         .child(text(msg).font(mono(if gone { 15.0 } else { 13.0 }, if gone { 700.0 } else { 600.0 })).color(if failed { red() } else if gone { ink() } else { muted() }).wrap().w_full());
+    if rate_limited && s.explore.yt_usable() && !key.starts_with("search:") {
+        r = r.child(text(l.t(
+            "YOU CAN STILL SEARCH YOUTUBE MUSIC ABOVE.",
+            "MIENTRAS TANTO PODÉS BUSCAR EN YOUTUBE MUSIC ARRIBA.",
+        )).font(mono(12.0, 600.0)).color(muted()).wrap().w_full());
+    }
     if gone {
         let mut buttons = row().gaps(10.0, 10.0).flex_wrap();
         if s.explore.stack.len() > 1 {

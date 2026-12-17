@@ -643,7 +643,7 @@ fn scene_explore_loading(s: &mut State) {
 
 fn scene_explore_failed(s: &mut State) {
     s.explore.open = true;
-    s.explore.pages.insert(explore::HOME.into(), explore::Load::Failed("Spotify asks to slow down; try again in a minute".into()));
+    s.explore.pages.insert(explore::HOME.into(), explore::Load::Failed("rate_limited".into()));
 }
 
 fn main() {

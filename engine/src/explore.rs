@@ -486,6 +486,12 @@ struct Hashes {
     ops: HashMap<String, String>,
 }
 
+#[derive(Serialize, Deserialize, Default)]
+struct CachedToken {
+    token: String,
+    exp_ms: u64,
+}
+
 pub struct Client {
     http: reqwest::Client,
     cache: PathBuf,
@@ -495,6 +501,9 @@ pub struct Client {
     /// When the hashes were last read from the web player (unix seconds), so a broken query
     /// does not start a scan on every request.
     scanned: Mutex<u64>,
+    /// Unix seconds until which we skip hitting `TOKEN_PAGE` again after a 429 (so simultaneous
+    /// requests like HOME + BROWSE do not double-hit a rate-limited endpoint).
+    rate_limited_until: Mutex<u64>,
     images: tokio::sync::Semaphore,
     yt: crate::ytmusic::YtMusic,
 }
@@ -503,24 +512,185 @@ fn now_s() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// Positive `Retry-After` seconds from a 429 response. Varnish often sends `retry-after: 0`,
+/// which we ignore so callers never retry in a tight loop.
+pub(crate) fn retry_after_secs(resp: &reqwest::Response) -> Option<u64> {
+    resp.headers()
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|&s| s > 0)
+}
+
+pub(crate) fn rate_limit_err(retry_after: Option<u64>) -> anyhow::Error {
+    match retry_after {
+        Some(s) if s > 0 => anyhow!("rate_limited:{s}"),
+        _ => anyhow!("rate_limited"),
+    }
+}
+
+pub(crate) fn parse_rate_limit_secs(err: &anyhow::Error) -> Option<u64> {
+    err.to_string().strip_prefix("rate_limited:").and_then(|s| s.parse::<u64>().ok()).filter(|&s| s > 0)
+}
+
+pub(crate) fn is_rate_limited_err(err: &anyhow::Error) -> bool {
+    let s = err.to_string();
+    s == "rate_limited" || s.starts_with("rate_limited:")
+}
+
+pub(crate) fn load_cached_token(cache: &std::path::Path) -> Option<(String, u64)> {
+    if cache.as_os_str().is_empty() {
+        return None;
+    }
+    let bytes = std::fs::read(cache.join("token.json")).ok()?;
+    let t: CachedToken = serde_json::from_slice(&bytes).ok()?;
+    let now_ms = now_s() * 1000;
+    if !t.token.is_empty() && t.exp_ms > now_ms + 60_000 { Some((t.token, t.exp_ms)) } else { None }
+}
+
+pub(crate) fn save_cached_token(cache: &std::path::Path, token: &str, exp_ms: u64) {
+    if cache.as_os_str().is_empty() || token.is_empty() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(cache);
+    let path = cache.join("token.json");
+    let tmp = cache.join(format!("token.{}.part", std::process::id()));
+    if let Ok(bytes) = serde_json::to_vec(&CachedToken { token: token.to_string(), exp_ms })
+        && std::fs::write(&tmp, bytes).is_ok()
+    {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+/// Converts a Pathfinder `Track` node into a download `spotify::Track`.
+fn track_from_node(v: &Value, album_fallback: &str) -> Option<crate::spotify::Track> {
+    let d = unwrap(v);
+    let mut uri = st(d, "uri");
+    if uri.is_empty() {
+        uri = st(d, "_uri");
+    }
+    let id = uri.strip_prefix("spotify:track:")?.to_string();
+    let title = st(d, "name");
+    if id.is_empty() || title.is_empty() {
+        return None;
+    }
+    let artist = arr(d, "artists.items").first().map(|a| st(a, "profile.name")).unwrap_or_default();
+    let album = {
+        let a = st(d, "albumOfTrack.name");
+        if a.is_empty() { album_fallback.to_string() } else { a }
+    };
+    let ms = num(d, "duration.totalMilliseconds").max(num(d, "trackDuration.totalMilliseconds"));
+    Some(crate::spotify::Track { id, artist, title, album, duration: (ms / 1000.0).round() as u32, yt: String::new() })
+}
+
+pub(crate) fn collection_from_playlist(pages: &[Value]) -> crate::spotify::Collection {
+    let Some(first) = pages.first() else {
+        return crate::spotify::Collection { kind: "playlist".into(), ..Default::default() };
+    };
+    let p = at(first, "data.playlistV2").cloned().unwrap_or_default();
+    let mut tracks = Vec::new();
+    for page in pages {
+        for it in arr(page, "data.playlistV2.content.items") {
+            if let Some(t) = track_from_node(it, "") {
+                tracks.push(t);
+            }
+        }
+    }
+    crate::spotify::Collection {
+        kind: "playlist".into(),
+        name: st(&p, "name"),
+        artist: String::new(),
+        cover: best_image(arr(&p, "images.items.0.sources"), 640),
+        tracks,
+    }
+}
+
+pub(crate) fn collection_from_album(pages: &[Value]) -> crate::spotify::Collection {
+    let Some(first) = pages.first() else {
+        return crate::spotify::Collection { kind: "album".into(), ..Default::default() };
+    };
+    let a = at(first, "data.albumUnion").cloned().unwrap_or_default();
+    let name = st(&a, "name");
+    let artist = st(&a, "artists.items.0.profile.name");
+    let mut tracks = Vec::new();
+    for page in pages {
+        for it in arr(page, "data.albumUnion.tracksV2.items") {
+            if let Some(t) = track_from_node(it, &name) {
+                tracks.push(t);
+            }
+        }
+    }
+    crate::spotify::Collection {
+        kind: "album".into(),
+        name,
+        artist,
+        cover: image_of(&a, 640),
+        tracks,
+    }
+}
+
+pub(crate) fn collection_from_track(v: &Value) -> Option<crate::spotify::Collection> {
+    let d = at(v, "data.trackUnion")?;
+    let t = track_from_node(d, "")?;
+    Some(crate::spotify::Collection {
+        kind: "track".into(),
+        name: t.title.clone(),
+        artist: t.artist.clone(),
+        cover: image_of(d, 640),
+        tracks: vec![t],
+    })
+}
+
 impl Client {
     pub fn new(cache: PathBuf, lang: &str) -> Client {
         let http = reqwest::Client::builder().user_agent(USER_AGENT).timeout(std::time::Duration::from_secs(30)).build().unwrap();
-        let mut hashes: Hashes = std::fs::read(cache.join("queries.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mut hashes: Hashes = if cache.as_os_str().is_empty() {
+            Hashes::default()
+        } else {
+            std::fs::read(cache.join("queries.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        };
         for (op, h) in SEED {
             hashes.ops.entry(op.to_string()).or_insert_with(|| h.to_string());
         }
-        Client { http, cache, lang: lang.to_string(), token: Mutex::new((String::new(), 0)), hashes: Mutex::new(hashes), scanned: Mutex::new(0), images: tokio::sync::Semaphore::new(6), yt: crate::ytmusic::YtMusic::new() }
+        let cached = load_cached_token(&cache).unwrap_or_default();
+        Client {
+            http,
+            cache,
+            lang: lang.to_string(),
+            token: Mutex::new(cached),
+            hashes: Mutex::new(hashes),
+            scanned: Mutex::new(0),
+            rate_limited_until: Mutex::new(0),
+            images: tokio::sync::Semaphore::new(6),
+            yt: crate::ytmusic::YtMusic::new(),
+        }
     }
 
     async fn get_text(&self, url: &str) -> Result<String> {
-        let resp = self.http.get(url).header("Accept-Language", &self.lang).send().await?;
-        let status = resp.status();
-        let body = resp.text().await?;
-        if !status.is_success() {
-            return Err(anyhow!("{url} returned HTTP {}", status.as_u16()));
+        for attempt in 0..2 {
+            let resp = self.http.get(url).header("Accept-Language", &self.lang).send().await?;
+            let status = resp.status();
+            if status.as_u16() == 429 {
+                let retry_after = retry_after_secs(&resp);
+                if attempt == 0 {
+                    let wait = retry_after.unwrap_or(2);
+                    if wait <= 8 {
+                        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                        continue;
+                    }
+                }
+                return Err(rate_limit_err(retry_after));
+            }
+            let body = resp.text().await?;
+            if !status.is_success() {
+                return Err(anyhow!("{url} returned HTTP {}", status.as_u16()));
+            }
+            return Ok(body);
         }
-        Ok(body)
+        Err(rate_limit_err(None))
     }
 
     async fn token(&self, fresh: bool) -> Result<String> {
@@ -529,7 +699,27 @@ impl Client {
         if !fresh && !t.0.is_empty() && t.1 > now_ms + 60_000 {
             return Ok(t.0.clone());
         }
-        let html = self.get_text(TOKEN_PAGE).await?;
+        if !fresh && let Some(cached) = load_cached_token(&self.cache) {
+            *t = cached.clone();
+            return Ok(cached.0);
+        }
+        {
+            let until = *self.rate_limited_until.lock().await;
+            let now = now_s();
+            if now < until {
+                return Err(rate_limit_err(Some(until - now)));
+            }
+        }
+        let html = match self.get_text(TOKEN_PAGE).await {
+            Ok(h) => h,
+            Err(e) => {
+                if is_rate_limited_err(&e) {
+                    let wait = parse_rate_limit_secs(&e).unwrap_or(5).clamp(5, 60);
+                    *self.rate_limited_until.lock().await = now_s() + wait;
+                }
+                return Err(e);
+            }
+        };
         let re = regex::Regex::new(r#"(?s)<script id="__NEXT_DATA__" type="application/json">(.*?)</script>"#).unwrap();
         let m = re.captures(&html).ok_or_else(|| anyhow!("no __NEXT_DATA__ in the embed page"))?;
         let nd: Value = serde_json::from_str(&m[1]).context("bad __NEXT_DATA__")?;
@@ -539,7 +729,9 @@ impl Client {
             return Err(anyhow!("no token in the embed page"));
         }
         let exp = num(session, "accessTokenExpirationTimestampMs") as u64;
-        *t = (token.clone(), if exp > 0 { exp } else { now_ms + 30 * 60_000 });
+        let exp_ms = if exp > 0 { exp } else { now_ms + 30 * 60_000 };
+        *t = (token.clone(), exp_ms);
+        save_cached_token(&self.cache, &token, exp_ms);
         Ok(token)
     }
 
@@ -558,8 +750,10 @@ impl Client {
         let found = scan_scripts(&self.http, &html).await?;
         let mut h = self.hashes.lock().await;
         h.ops.extend(found);
-        let _ = std::fs::create_dir_all(&self.cache);
-        let _ = std::fs::write(self.cache.join("queries.json"), serde_json::to_vec_pretty(&*h).unwrap_or_default());
+        if !self.cache.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(&self.cache);
+            let _ = std::fs::write(self.cache.join("queries.json"), serde_json::to_vec_pretty(&*h).unwrap_or_default());
+        }
         Ok(())
     }
 
@@ -571,11 +765,13 @@ impl Client {
         self.hashes.lock().await.ops.get(op).cloned().ok_or_else(|| anyhow!("Spotify has no query {op} any more"))
     }
 
-    /// One GraphQL query. It gets a new token on 401, and new hashes when Spotify does not know one.
+    /// One GraphQL query. It gets a new token on 401, retries once on 429, and finds new hashes
+    /// when Spotify does not know one.
     pub async fn query(&self, op: &str, vars: Value) -> Result<Value> {
         let mut fresh_token = false;
         let mut rescanned = false;
-        for _ in 0..3 {
+        let mut retried_429 = false;
+        for _ in 0..4 {
             let token = self.token(fresh_token).await?;
             let hash = self.hash(op).await?;
             let body = json!({"variables": vars, "operationName": op, "extensions": {"persistedQuery": {"version": 1, "sha256Hash": hash}}});
@@ -591,6 +787,7 @@ impl Client {
                 .send()
                 .await?;
             let status = resp.status().as_u16();
+            let retry_after = if status == 429 { retry_after_secs(&resp) } else { None };
             let text = resp.text().await?;
             if status == 401 && !fresh_token {
                 fresh_token = true;
@@ -603,7 +800,15 @@ impl Client {
                 continue;
             }
             if status == 429 {
-                return Err(anyhow!("Spotify asks to slow down; try again in a minute"));
+                if !retried_429 {
+                    let wait = retry_after.unwrap_or(2);
+                    if wait <= 8 {
+                        retried_429 = true;
+                        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                        continue;
+                    }
+                }
+                return Err(rate_limit_err(retry_after));
             }
             if status != 200 {
                 return Err(anyhow!("Spotify returned HTTP {status} for {op}"));
@@ -620,6 +825,55 @@ impl Client {
             return Ok(v);
         }
         Err(anyhow!("Spotify did not answer {op}"))
+    }
+
+    /// Reads a full playlist, album or track for downloading, using Pathfinder pagination (100
+    /// tracks per playlist request, 300 per album) instead of scraping one embed page per track.
+    pub async fn extract_collection(&self, kind: &str, id: &str) -> Result<crate::spotify::Collection> {
+        let uri = format!("spotify:{kind}:{id}");
+        match kind {
+            "playlist" => {
+                let mut pages = Vec::new();
+                let mut offset = 0usize;
+                loop {
+                    if offset > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    }
+                    let v = found(self.query("fetchPlaylist", json!({"uri": uri, "offset": offset, "limit": 100, "enableWatchFeedEntrypoint": false})).await?, "playlistV2")?;
+                    let total = num(&v, "data.playlistV2.content.totalCount") as usize;
+                    let got = arr(&v, "data.playlistV2.content.items").len();
+                    pages.push(v);
+                    offset += got;
+                    if got == 0 || offset >= total {
+                        break;
+                    }
+                }
+                Ok(collection_from_playlist(&pages))
+            }
+            "album" => {
+                let mut pages = Vec::new();
+                let mut offset = 0usize;
+                loop {
+                    if offset > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    }
+                    let v = found(self.query("getAlbum", json!({"uri": uri, "locale": "", "offset": offset, "limit": 300})).await?, "albumUnion")?;
+                    let total = num(&v, "data.albumUnion.tracksV2.totalCount") as usize;
+                    let got = arr(&v, "data.albumUnion.tracksV2.items").len();
+                    pages.push(v);
+                    offset += got;
+                    if got == 0 || offset >= total {
+                        break;
+                    }
+                }
+                Ok(collection_from_album(&pages))
+            }
+            "track" => {
+                let v = found(self.query("getTrack", json!({"uri": uri})).await?, "trackUnion")?;
+                collection_from_track(&v).ok_or_else(|| anyhow!("Spotify did not return the track"))
+            }
+            _ => Err(anyhow!("cannot extract {uri}")),
+        }
     }
 
     pub async fn home(&self) -> Result<Page> {
@@ -652,6 +906,9 @@ impl Client {
                 let mut page = Page::default();
                 let mut offset = 0;
                 loop {
+                    if offset > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    }
                     let v = found(self.query("fetchPlaylist", json!({"uri": uri, "offset": offset, "limit": 100, "enableWatchFeedEntrypoint": false})).await?, "playlistV2")?;
                     let part = playlist_page(&v);
                     let total = num(&v, "data.playlistV2.content.totalCount") as usize;
@@ -1098,5 +1355,41 @@ mod tests {
         assert_eq!(thousands(28350251), "28,350,251");
         assert_eq!(plain("Hi <a href=\"x\">Daft &amp; Punk</a>"), "Hi Daft & Punk");
         assert_eq!(best_image(&[json!({"url":"a","width":64}), json!({"url":"b","width":300}), json!({"url":"c","width":640})], 300), "b");
+    }
+
+    #[test]
+    fn collections_from_pathfinder_and_rate_limit_helpers() {
+        let p = collection_from_playlist(&[fixture("playlist")]);
+        assert_eq!(p.kind, "playlist");
+        assert!(!p.name.is_empty() && p.tracks.len() == 4);
+        assert_eq!(p.tracks[0].artist, "Don Toliver");
+        assert_eq!(p.tracks[0].title, "VOGUE (feat. Tame Impala & FKA Twigs)");
+        assert_eq!(p.tracks[0].album, "NITROUS");
+        assert_eq!(p.tracks[0].id, "0KZi2EIPlUGzm75Mcp9MGo");
+
+        let a = collection_from_album(&[fixture("album")]);
+        assert_eq!(a.kind, "album");
+        assert_eq!(a.name, "Random Access Memories");
+        assert_eq!(a.artist, "Daft Punk");
+        assert_eq!(a.tracks.len(), 4);
+        assert!(a.tracks.iter().all(|t| t.album == "Random Access Memories"));
+
+        let e = rate_limit_err(Some(30));
+        assert!(is_rate_limited_err(&e));
+        assert_eq!(parse_rate_limit_secs(&e), Some(30));
+        let e0 = rate_limit_err(None);
+        assert!(is_rate_limited_err(&e0));
+        assert_eq!(parse_rate_limit_secs(&e0), None);
+        assert!(!is_rate_limited_err(&anyhow!("not_found")));
+
+        // Shared disk token cache persists valid tokens and ignores expired ones.
+        let dir = std::env::temp_dir().join(format!("spotseek-token-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let future = (now_s() + 1800) * 1000;
+        save_cached_token(&dir, "tok-fresh", future);
+        assert_eq!(load_cached_token(&dir), Some(("tok-fresh".into(), future)));
+        save_cached_token(&dir, "tok-old", now_s() * 1000);
+        assert_eq!(load_cached_token(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

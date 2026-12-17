@@ -2,6 +2,8 @@
 //! names and a short-lived token, and the token reads the full track list.
 
 use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, anyhow};
 use num_bigint::BigUint;
@@ -212,37 +214,77 @@ impl Http {
     }
 
     async fn get(&self, url: &str, token: Option<&str>) -> Result<String> {
-        let mut req = self.0.get(url);
-        if let Some(t) = token {
-            req = req.bearer_auth(t).header("Accept", "application/json");
+        for attempt in 0..2 {
+            let mut req = self.0.get(url);
+            if let Some(t) = token {
+                req = req.bearer_auth(t).header("Accept", "application/json");
+            }
+            let resp = req.send().await?;
+            let status = resp.status();
+            if status.as_u16() == 429 {
+                let retry_after = crate::explore::retry_after_secs(&resp);
+                if attempt == 0 {
+                    let wait = retry_after.unwrap_or(2);
+                    if wait <= 8 {
+                        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                        continue;
+                    }
+                }
+                return Err(anyhow!("Spotify asked to slow down (HTTP 429); wait a minute and try again"));
+            }
+            let body = resp.text().await?;
+            if !status.is_success() {
+                return Err(anyhow!("{url} returned HTTP {}", status.as_u16()));
+            }
+            return Ok(body);
         }
-        let resp = req.send().await?;
-        let status = resp.status();
-        let body = resp.text().await?;
-        if !status.is_success() {
-            return Err(anyhow!("{url} returned HTTP {}", status.as_u16()));
-        }
-        Ok(body)
+        Err(anyhow!("Spotify asked to slow down (HTTP 429); wait a minute and try again"))
     }
 
-    async fn embed(&self, kind: &str, id: &str) -> Result<(Entity, String)> {
+    async fn embed(&self, kind: &str, id: &str, cache: Option<&Path>) -> Result<(Entity, String)> {
         let html = self.get(&format!("https://open.spotify.com/embed/{kind}/{id}"), None).await?;
         let nd = next_data(&html)?;
         let state = &nd["props"]["pageProps"]["state"];
         let entity: Entity = serde_json::from_value(state["data"]["entity"].clone()).context("bad entity")?;
-        let token = state["settings"]["session"]["accessToken"].as_str().unwrap_or("").to_string();
+        let session = &state["settings"]["session"];
+        let token = session["accessToken"].as_str().unwrap_or("").to_string();
+        if let Some(dir) = cache
+            && !token.is_empty()
+        {
+            let exp = session["accessTokenExpirationTimestampMs"].as_u64().unwrap_or(0);
+            let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+            crate::explore::save_cached_token(dir, &token, if exp > 0 { exp } else { now_ms + 30 * 60_000 });
+        }
         Ok((entity, token))
     }
 
+    /// Fallback when Pathfinder fails: fetches missing track embeds gently (at most 2 at a time,
+    /// spaced out) and stops immediately on HTTP 429 so we never flood `open.spotify.com`.
     async fn tracks_by_id(&self, ids: Vec<String>) -> HashMap<String, Track> {
-        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
+        let stop_429 = std::sync::Arc::new(AtomicBool::new(false));
         let mut set = tokio::task::JoinSet::new();
         let client = std::sync::Arc::new(Http(self.0.clone()));
         for id in ids {
-            let (sem, client) = (sem.clone(), client.clone());
+            let (sem, client, stop_429) = (sem.clone(), client.clone(), stop_429.clone());
             set.spawn(async move {
                 let _p = sem.acquire().await;
-                client.embed("track", &id).await.ok().map(|(e, _)| (id, track_from_entity(&e)))
+                if stop_429.load(Ordering::Relaxed) {
+                    return None;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                if stop_429.load(Ordering::Relaxed) {
+                    return None;
+                }
+                match client.embed("track", &id, None).await {
+                    Ok((e, _)) => Some((id, track_from_entity(&e))),
+                    Err(e) => {
+                        if e.to_string().contains("HTTP 429") {
+                            stop_429.store(true, Ordering::Relaxed);
+                        }
+                        None
+                    }
+                }
             });
         }
         let mut out = HashMap::new();
@@ -260,47 +302,73 @@ fn ordered(by_id: &HashMap<String, Track>, ids: &[String]) -> Vec<Track> {
 }
 
 /// Reads a public Spotify playlist, album or track.
+#[allow(dead_code)]
 pub async fn extract(input: &str) -> Result<Collection> {
+    extract_with_cache(input, None).await
+}
+
+/// Reads a public Spotify playlist, album or track, sharing the anonymous token and Pathfinder
+/// query hashes in `cache` when provided. Uses Pathfinder pagination first (100 tracks per
+/// playlist request instead of scraping one embed page per track), falling back to embed pages
+/// only if Pathfinder fails for a non-rate-limit reason.
+pub async fn extract_with_cache(input: &str, cache: Option<&Path>) -> Result<Collection> {
     let (kind, id) = detect(input)?;
+    let client = crate::explore::Client::new(cache.map(Path::to_path_buf).unwrap_or_default(), "en");
+    match client.extract_collection(&kind, &id).await {
+        Ok(coll) if !coll.tracks.is_empty() => return Ok(coll),
+        Err(e) if e.to_string() == "not_found" => {
+            return Err(anyhow!("this {kind} is private or does not exist"));
+        }
+        Err(e) if crate::explore::is_rate_limited_err(&e) => {
+            return Err(anyhow!("Spotify asked to slow down (HTTP 429); wait a minute and try again"));
+        }
+        _ => {}
+    }
+    extract_via_embed(&kind, &id, cache).await
+}
+
+async fn extract_via_embed(kind: &str, id: &str, cache: Option<&Path>) -> Result<Collection> {
     let http = Http::new();
-    let (e, token) = http.embed(&kind, &id).await?;
+    let (e, token) = http.embed(kind, id, cache).await?;
     let cover = e.cover();
-    match kind.as_str() {
+    match kind {
         "track" => {
             let t = track_from_entity(&e);
-            Ok(Collection { kind, name: t.title.clone(), artist: t.artist.clone(), cover, tracks: vec![t] })
+            Ok(Collection { kind: kind.into(), name: t.title.clone(), artist: t.artist.clone(), cover, tracks: vec![t] })
         }
         "album" => {
             let artist = first_artist(&e.subtitle);
             let mut by_id: HashMap<String, Track> = e.track_list.iter().filter_map(|it| item_id(&it.uri).map(|id| (id, track_from_item(it)))).collect();
             let mut ids = e.order();
-            if !token.is_empty() {
-                if let Ok(full) = album_ids(&http, &id, &token).await {
-                    if !full.is_empty() {
-                        ids = full;
-                    }
-                }
+            if !token.is_empty()
+                && let Ok(full) = album_ids(&http, id, &token).await
+                && !full.is_empty()
+            {
+                ids = full;
             }
             let missing: Vec<String> = ids.iter().filter(|i| !by_id.contains_key(*i)).cloned().collect();
-            by_id.extend(http.tracks_by_id(missing).await);
+            if !missing.is_empty() {
+                by_id.extend(http.tracks_by_id(missing).await);
+            }
             let mut tracks = ordered(&by_id, &ids);
             for t in &mut tracks {
                 t.album = e.name.clone();
             }
-            Ok(Collection { kind, name: e.name.clone(), artist, cover, tracks })
+            Ok(Collection { kind: kind.into(), name: e.name.clone(), artist, cover, tracks })
         }
         _ => {
             let mut by_id: HashMap<String, Track> = e.track_list.iter().filter_map(|it| item_id(&it.uri).map(|id| (id, track_from_item(it)))).collect();
             let mut ids = e.order();
-            if !token.is_empty() {
-                if let Ok(full) = playlist_ids(&http, &id, &token).await {
-                    if !full.is_empty() {
-                        ids = full;
-                    }
-                }
+            if !token.is_empty()
+                && let Ok(full) = playlist_ids(&http, id, &token).await
+                && !full.is_empty()
+            {
+                ids = full;
             }
             let missing: Vec<String> = ids.iter().filter(|i| !by_id.contains_key(*i)).cloned().collect();
-            by_id.extend(http.tracks_by_id(missing).await);
+            if !missing.is_empty() {
+                by_id.extend(http.tracks_by_id(missing).await);
+            }
             Ok(Collection { kind: "playlist".into(), name: e.name.clone(), artist: String::new(), cover, tracks: ordered(&by_id, &ids) })
         }
     }
@@ -332,11 +400,24 @@ async fn album_ids(http: &Http, id: &str, token: &str) -> Result<Vec<String>> {
 /// Downloads `url` to `path` (through a temporary file), at most 8 MB.
 pub async fn download_file(url: &str, path: &std::path::Path) -> Result<()> {
     let http = Http::new();
-    let resp = http.0.get(url).timeout(std::time::Duration::from_secs(30)).send().await?;
-    if !resp.status().is_success() {
-        return Err(anyhow!("HTTP {}", resp.status().as_u16()));
+    let mut bytes = None;
+    for attempt in 0..2 {
+        let resp = http.0.get(url).timeout(std::time::Duration::from_secs(30)).send().await?;
+        if resp.status().as_u16() == 429 {
+            let wait = crate::explore::retry_after_secs(&resp).unwrap_or(2);
+            if attempt == 0 && wait <= 8 {
+                tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                continue;
+            }
+            return Err(anyhow!("HTTP 429"));
+        }
+        if !resp.status().is_success() {
+            return Err(anyhow!("HTTP {}", resp.status().as_u16()));
+        }
+        bytes = Some(resp.bytes().await?);
+        break;
     }
-    let bytes = resp.bytes().await?;
+    let bytes = bytes.ok_or_else(|| anyhow!("HTTP 429"))?;
     if bytes.len() > 8 << 20 {
         return Err(anyhow!("too big"));
     }
