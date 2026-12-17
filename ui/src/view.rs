@@ -13,7 +13,7 @@ use crate::account::Account;
 use crate::gfx;
 use crate::i18n::{self, Lang};
 use crate::media::{Cover, Wave, clock};
-use crate::model::{Detail, Phase, State, TState, Track};
+use crate::model::{CustomLinkState, Detail, Phase, State, TState, Track};
 use crate::notes::Level;
 use crate::update::Up;
 
@@ -942,7 +942,11 @@ fn cell(s: &State, i: usize, t: &Track, open: bool, width: f32, list: bool) -> E
         TState::Done => (stripe(i), ink(), if t.youtube { "YT".into() } else { "OK".into() }),
         TState::Failed => (Color::TRANSPARENT, ink(), l.t("TRYING YT…", "PROBANDO YT…").into()),
         TState::YtSearch | TState::YtDownload => (yellow(), ink(), "→ YT".into()),
-        TState::Missing => (Color::TRANSPARENT, muted(), l.t("MISSING", "FALTA").into()),
+        TState::Missing => match t.link_state {
+            CustomLinkState::Checking => (yellow(), ink(), l.t("CHECKING…", "REVISANDO…").into()),
+            CustomLinkState::Ready { .. } => (yellow(), ink(), l.t("READY ↓", "LISTO ↓").into()),
+            _ => (Color::TRANSPARENT, muted(), l.t("MISSING", "FALTA").into()),
+        },
         TState::Have => (Color::TRANSPARENT, ink(), String::new()),
         TState::Queued => (Color::TRANSPARENT, ink(), l.t("AGAIN ↓", "DE NUEVO ↓").into()),
         TState::Skipped => (Color::TRANSPARENT, muted(), l.t("HAD IT", "YA ESTABA").into()),
@@ -1143,6 +1147,117 @@ fn fact(label: &str, value: &str) -> El {
         .child(text(value.to_string()).font(mono(13.0, 600.0)).color(paper()))
 }
 
+/// Inline custom YouTube URL input for a missing track (ready to accept other link types later).
+/// Shows live checking state, verified title/length when ready, and a download icon button.
+fn missing_link_row(s: &State, i: usize, t: &Track, width: f32, dark: bool) -> (El, f32) {
+    let l = s.lang;
+    let narrow = width < 600.0;
+    let px = if width < COMPACT_W { 14.0 } else if dark { 18.0 } else { 28.0 };
+    let fg = if dark { paper() } else { ink() };
+    let dim = if dark { paper().alpha(0.55) } else { muted() };
+    let ok_color = if dark { hex("#5fdcb4").unwrap_or(Color::WHITE) } else { c("#1d7a44") };
+    let bg = if dark { ink() } else { paper() };
+
+    let input = text_input(&t.link_edit, mono(12.5, 500.0))
+        .key(format!("ml-in-{i}"))
+        .single_line()
+        .w_full()
+        .color(ink())
+        .caret(ink(), red().alpha(0.25))
+        .placeholder(l.t("PASTE YOUTUBE LINK…", "PEGÁ UN LINK DE YOUTUBE…"), muted())
+        .on_edit(move |s: &mut State| &mut s.tracks[i].link_edit)
+        .on_submit(move |s: &mut State, _: &mut Tx| {
+            if matches!(s.tracks.get(i).map(|x| &x.link_state), Some(CustomLinkState::Ready { .. })) {
+                s.download_custom_link(i);
+            } else {
+                s.sync_custom_links();
+            }
+        });
+    let boxed = row()
+        .key(format!("ml-box-{i}"))
+        .h(30.0)
+        .px(10.0)
+        .center_y()
+        .border(2.0, if matches!(t.link_state, CustomLinkState::Invalid | CustomLinkState::Error(_)) { red() } else if matches!(t.link_state, CustomLinkState::Ready { .. }) { ok_color } else { ink() })
+        .fill(Color::WHITE)
+        .child(input);
+
+    let dl_btn = |ready: bool| -> Option<El> {
+        if !ready {
+            return None;
+        }
+        Some(
+            row()
+                .key(format!("ml-dl-{i}"))
+                .size(30.0, 30.0)
+                .center()
+                .border(2.0, if dark { yellow() } else { ink() })
+                .fill(if dark { yellow() } else { ink() })
+                .hover(red())
+                .cursor(Cursor::Pointer)
+                .role("button")
+                .label(l.t("Download from YouTube link", "Descargar desde link de YouTube"))
+                .on_press(move |s: &mut State| s.download_custom_link(i))
+                .child(text("↓").font(mono(16.0, 700.0)).color(if dark { ink() } else { paper() })),
+        )
+    };
+
+    let status_el: Option<El> = match &t.link_state {
+        CustomLinkState::Empty => None,
+        CustomLinkState::Invalid => Some(text(l.t("NOT A YOUTUBE LINK", "NO ES UN LINK DE YOUTUBE")).font(mono(11.0, 600.0)).color(red()).truncate()),
+        CustomLinkState::Checking => Some(
+            row().gap(6.0).center_y()
+                .child(el().size(7.0, 7.0).radius(4.0).fill(fg).cycle(BLINK))
+                .child(text(l.t("CHECKING LINK…", "REVISANDO LINK…")).font(mono(11.0, 600.0)).color(dim).cycle(BLINK)),
+        ),
+        CustomLinkState::Ready { title, duration, .. } => {
+            let len = if *duration > 0 { format!(" · {}", clock(*duration as f64)) } else { String::new() };
+            let label = format!("✓ {}{len}", title.to_uppercase());
+            Some(text(label).font(mono(11.0, 600.0)).color(ok_color).truncate())
+        }
+        CustomLinkState::Downloading => Some(
+            row().px(8.0).py(3.0).fill(yellow())
+                .child(text(l.t("DOWNLOADING…", "DESCARGANDO…")).font(mono(11.0, 700.0)).color(ink()).cycle(BLINK)),
+        ),
+        CustomLinkState::Error(_) => Some(text(l.t("LINK UNAVAILABLE", "LINK NO DISPONIBLE")).font(mono(11.0, 600.0)).color(red()).truncate()),
+    };
+
+    let ready = matches!(t.link_state, CustomLinkState::Ready { .. });
+    if narrow {
+        let mut line1 = row().w_full().gap(8.0).center_y().child(boxed.grow(1.0).min_w(0.0));
+        if let Some(btn) = dl_btn(ready) {
+            line1 = line1.child(btn);
+        }
+        let has_status = status_el.is_some();
+        let mut c = col().key(format!("ml-row-{i}")).w_full().px(px).py(7.0).gap(6.0).fill(bg).child(line1);
+        if let Some(st) = status_el {
+            c = c.child(st.w_full());
+        }
+        if !dark {
+            c = c.child(el().w_full().h(1.0).fill(ink().alpha(0.14)));
+        }
+        let h = if has_status { 68.0 } else { 46.0 };
+        (c, h)
+    } else {
+        let mut r = row().key(format!("ml-row-{i}")).w_full().h(44.0).px(px).gap(12.0).center_y().fill(bg)
+            .child(boxed.w((width * 0.42).clamp(240.0, 420.0)));
+        if let Some(st) = status_el {
+            r = r.child(st.grow(1.0).min_w(0.0));
+        } else {
+            r = r.child(text(l.t("YOUTUBE LINK", "LINK DE YOUTUBE")).font(mono(11.0, 500.0)).color(dim).grow(1.0).min_w(0.0));
+        }
+        if let Some(btn) = dl_btn(ready) {
+            r = r.child(btn);
+        }
+        let wrapped = if dark {
+            r
+        } else {
+            col().key(format!("ml-wrap-{i}")).w_full().child(r).child(el().w_full().h(1.0).fill(ink().alpha(0.14)))
+        };
+        (wrapped, 45.0)
+    }
+}
+
 /// The band under a row: closed (no height), or open with the details of `open`.
 fn band(s: &State, key: String, open: Option<String>, width: f32) -> El {
     let detail = open.as_deref().and_then(|k| s.detail_of(k).map(|d| (k.to_string(), d)));
@@ -1152,10 +1267,19 @@ fn band(s: &State, key: String, open: Option<String>, width: f32) -> El {
         let t = s.tracks.get(i)?;
         (t.in_run || !t.cands.is_empty()).then(|| cand_list(s, i, t, width))
     });
+    let missing_link = detail.as_ref().and_then(|(k, _)| {
+        let i = k.strip_prefix('c')?.parse::<usize>().ok()?;
+        let t = s.tracks.get(i)?;
+        (t.state == TState::Missing).then(|| missing_link_row(s, i, t, width, true))
+    });
     let files_h = files.as_ref().map_or(0.0, |(_, h)| *h);
-    let mut b = el().key(key).w_full().h(detail.as_ref().map_or(0.0, |(_, d)| panel_h(s.lang, d, width) + files_h + 10.0)).clip_rounded(0.0).motion(Spring::new(OPEN_SECS, 0.0));
+    let missing_h = missing_link.as_ref().map_or(0.0, |(_, h)| *h);
+    let mut b = el().key(key).w_full().h(detail.as_ref().map_or(0.0, |(_, d)| panel_h(s.lang, d, width) + files_h + missing_h + 10.0)).clip_rounded(0.0).motion(Spring::new(OPEN_SECS, 0.0));
     if let Some((k, d)) = detail {
         let mut c = col().key(format!("open-{k}")).w_full().child(detail_panel(s, &k, &d, width));
+        if let Some((ml, _)) = missing_link {
+            c = c.child(ml);
+        }
         if let Some((f, _)) = files {
             c = c.child(f);
         }
@@ -1710,13 +1834,14 @@ fn poster(s: &State, size: [f32; 2]) -> El {
         let fs = (h * 0.9).floor();
         let title = t.title.to_uppercase();
         let had = t.state == TState::Skipped || t.state == TState::Have;
-        let missing = !had && t.state != TState::Done;
+        let downloading_yt = t.state == TState::YtDownload;
+        let missing = !had && !downloading_yt && t.state != TState::Done;
         let mut label = text(title.clone()).font(display(fs)).color(ink()).truncate().shrink().min_w(0.0);
         if missing {
             label = label.strike(0, title.len(), Some(ink()));
         }
         let key = format!("c{i}");
-        let fill = if missing { c("#bdbdbb") } else if had { paper() } else { stripe(i) };
+        let fill = if downloading_yt { yellow() } else if missing { c("#bdbdbb") } else if had { paper() } else { stripe(i) };
         let mut row_el = row().key(format!("p{i}")).w_full().h(h).px(if v { 16.0 } else { 28.0 }).gap(14.0).center_y().clip_rounded(0.0)
             .fill(fill)
             .cursor(Cursor::Pointer).role("button").label(format!("{} details", t.title))
@@ -1732,6 +1857,9 @@ fn poster(s: &State, size: [f32; 2]) -> El {
         if t.youtube && t.state == TState::Done {
             row_el = row_el.child(tag("YT"));
         }
+        if downloading_yt {
+            row_el = row_el.child(text(l.t("DOWNLOADING FROM YOUTUBE…", "DESCARGANDO DE YOUTUBE…")).font(mono((fs * 0.35).clamp(10.0, 16.0), 700.0)).color(ink()).cycle(BLINK));
+        }
         if had {
             row_el = row_el.child(tag(l.t("ALREADY HAD", "YA ESTABA")));
         }
@@ -1740,6 +1868,9 @@ fn poster(s: &State, size: [f32; 2]) -> El {
         }
         let open = (s.open.as_deref() == Some(key.as_str())).then_some(key);
         stripes = stripes.child(row_el).child(band(s, format!("pband-{i}"), open, size[0]));
+        if missing {
+            stripes = stripes.child(missing_link_row(s, i, t, size[0], false).0);
+        }
     }
     let mb = s.tracks.iter().filter(|t| t.state == TState::Done && !t.youtube).map(|t| t.total).sum::<u64>() as f32 / 1_000_000.0;
     let yt = s.tracks.iter().filter(|t| t.youtube && t.state == TState::Done).count();
@@ -1764,12 +1895,33 @@ fn poster(s: &State, size: [f32; 2]) -> El {
             .child(if s.dl_uri.is_empty() { el().key("to-explore") } else { link_text("to-explore", l.t("← EXPLORE", "← EXPLORAR")).on_press(|s: &mut State| s.set_tab(true)) })
             .child(link_text("new-link", l.t("NEW DOWNLOAD →", "NUEVA DESCARGA →")).on_press(|s: &mut State| s.new_link())));
     let folder = button("open-folder", l.t("OPEN FOLDER →", "ABRIR CARPETA →"), true).on_press(|s: &mut State| open_folder(if s.out_dir.is_empty() { &s.settings.dir } else { &s.out_dir }));
+    let ready_n = s.ready_custom_links();
+    let dl_ready = (ready_n > 0).then(|| {
+        let label = match (l, ready_n) {
+            (Lang::En, 1) => "DOWNLOAD READY ↓".into(),
+            (Lang::En, n) => format!("DOWNLOAD READY ({n}) ↓"),
+            (Lang::Es, 1) => "DESCARGAR LISTO ↓".into(),
+            (Lang::Es, n) => format!("DESCARGAR LISTOS ({n}) ↓"),
+        };
+        row().key("dl-ready").h(42.0).px(18.0).center().fill(red()).border(2.0, ink()).cursor(Cursor::Pointer).role("button").label(&label)
+            .hover(ink())
+            .on_press(|s: &mut State| s.download_all_ready_links())
+            .child(text(label).font(mono(13.0, 700.0)).color(paper()))
+    });
     let stats = text(stats).key("stats").font(mono(13.0, 600.0)).color(ink());
     let bottom = if v {
         // The numbers wrap under the button.
-        col().key("poster-bottom").w_full().px(edge).py(12.0).gap(10.0).child(folder).child(stats.w_full().wrap().align(Align::Center))
+        let mut actions = row().w_full().gaps(10.0, 10.0).flex_wrap().center().child(folder);
+        if let Some(b) = dl_ready {
+            actions = actions.child(b);
+        }
+        col().key("poster-bottom").w_full().px(edge).py(12.0).gap(10.0).child(actions).child(stats.w_full().wrap().align(Align::Center))
     } else {
-        row().key("poster-bottom").w_full().h(70.0).px(24.0).gap(20.0).center().child(folder).child(stats)
+        let mut r = row().key("poster-bottom").w_full().h(70.0).px(24.0).gap(16.0).center().child(folder);
+        if let Some(b) = dl_ready {
+            r = r.child(b);
+        }
+        r.child(stats)
     };
     let mut list = col().key("poster-list").w_full().child(stripes);
     if has_history {

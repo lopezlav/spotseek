@@ -14,6 +14,14 @@ use crate::rank::{base_title, main_artist, norm};
 use crate::ytmusic::YtMusic;
 
 #[derive(Clone, Debug, Default, PartialEq)]
+pub struct LinkInfo {
+    pub title: String,
+    pub artist: String,
+    pub duration: u32,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Candidate {
     pub title: String,
     pub artist: String,
@@ -255,6 +263,48 @@ impl YtDlp {
         }
         full.sort_by(|x, y| y.score.partial_cmp(&x.score).unwrap_or(std::cmp::Ordering::Equal));
         Ok(full)
+    }
+
+    /// Checks whether `url` is a valid, downloadable link and returns its title and length.
+    /// For YouTube links, checks YouTube Music's fast `next` endpoint first and falls back to
+    /// `yt-dlp --skip-download` (which also supports future sources like SoundCloud).
+    pub async fn check_url(&self, url: &str) -> Result<LinkInfo> {
+        let trimmed = url.trim();
+        let Some(id) = crate::ytmusic::video_id(trimmed) else {
+            return Err(anyhow!("not a YouTube link"));
+        };
+        if let Ok(s) = self.ytm.video(&id).await {
+            return Ok(LinkInfo {
+                title: s.title,
+                artist: s.artist,
+                duration: s.secs,
+                url: format!("https://music.youtube.com/watch?v={id}"),
+            });
+        }
+        let target = format!("https://www.youtube.com/watch?v={id}");
+        let attempts: [&[&str]; 3] = [&[], &["--extractor-args", "youtube:player_client=default,web_safari"], &["--extractor-args", "youtube:player_client=web_safari,tv"]];
+        let mut last = anyhow!("link is unavailable");
+        for extra in attempts {
+            let mut args = vec!["--skip-download", "--no-playlist", "--print", "%(title)s\t%(duration)s\t%(uploader)s"];
+            args.extend_from_slice(extra);
+            args.push(&target);
+            match self.run(Duration::from_secs(20), &args).await {
+                Ok(out) => {
+                    if let Some(line) = out.lines().map(str::trim).find(|l| !l.is_empty()) {
+                        let mut p = line.splitn(3, '\t');
+                        let title = p.next().unwrap_or("").trim().to_string();
+                        let duration = p.next().and_then(|s| s.trim().parse::<f64>().ok()).map(|d| d.round() as u32).unwrap_or(0);
+                        let artist = p.next().unwrap_or("").trim().to_string();
+                        if !title.is_empty() {
+                            return Ok(LinkInfo { title, artist, duration, url: target });
+                        }
+                    }
+                    last = anyhow!("link is unavailable");
+                }
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
     }
 
     /// Downloads the best audio of `c` into `dir` as `name.<ext>`. Returns the file.

@@ -96,6 +96,7 @@ pub fn parse(line: &str) -> Option<Event> {
 }
 
 /// What a run needs from the settings.
+#[derive(Default)]
 pub struct Request {
     pub url: String,
     pub dir: String,
@@ -115,6 +116,37 @@ pub struct Request {
     pub cover_out: String,
     /// Every line the backend writes (stdout and stderr) is copied here.
     pub log: Option<PathBuf>,
+    /// Optional metadata overrides when downloading a missing track from a custom URL.
+    pub track_artist: String,
+    pub track_title: String,
+    pub track_album: String,
+    pub track_id: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct LinkCheck {
+    pub ok: bool,
+    pub title: String,
+    pub artist: String,
+    pub duration: u32,
+    pub url: String,
+    pub error: String,
+}
+
+/// Verifies a custom link (currently YouTube / YouTube Music) using `spotseek-backend --check-url`.
+pub fn check_url(url: &str) -> Result<LinkCheck, String> {
+    let bin = binary();
+    let mut cmd = Command::new(&bin);
+    cmd.arg("--check-url").arg(url).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().map_err(|e| format!("cannot start {}: {e}", bin.display()))?;
+    let line = String::from_utf8_lossy(&out.stdout).lines().map(str::trim).find(|l| l.starts_with('{')).unwrap_or("").to_string();
+    serde_json::from_str::<LinkCheck>(&line).map_err(|_| "could not check link".to_string())
 }
 
 /// A running backend. Dropping it does not stop the run; call `stop`.
@@ -171,6 +203,18 @@ impl Run {
         }
         if !req.cover_out.is_empty() {
             cmd.arg("--cover-out").arg(&req.cover_out);
+        }
+        if !req.track_artist.is_empty() {
+            cmd.arg("--track-artist").arg(&req.track_artist);
+        }
+        if !req.track_title.is_empty() {
+            cmd.arg("--track-title").arg(&req.track_title);
+        }
+        if !req.track_album.is_empty() {
+            cmd.arg("--track-album").arg(&req.track_album);
+        }
+        if !req.track_id.is_empty() {
+            cmd.arg("--track-id").arg(&req.track_id);
         }
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)]

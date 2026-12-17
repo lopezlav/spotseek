@@ -43,6 +43,11 @@ pub struct Options {
     pub parallel: usize,
     /// Where the peer memory and the search cache are kept (None: nothing is kept).
     pub state_dir: Option<PathBuf>,
+    /// Optional track metadata overrides when downloading a missing track from a custom URL.
+    pub track_artist: String,
+    pub track_title: String,
+    pub track_album: String,
+    pub track_id: String,
 }
 
 /// Messages from the app window (stdin lines).
@@ -215,7 +220,18 @@ async fn run_in(o: Options, emit: Emitter, mut controls: mpsc::UnboundedReceiver
         });
     }
 
-    let coll = if from_youtube {
+    let coll = if let Some(vid) = ytmusic::video_id(&o.input).filter(|_| !o.track_artist.is_empty() || !o.track_title.is_empty()) {
+        emit.emit(Event::phase("youtube"));
+        let track = Track {
+            id: if o.track_id.is_empty() { vid.clone() } else { o.track_id.clone() },
+            artist: o.track_artist.clone(),
+            title: o.track_title.clone(),
+            album: o.track_album.clone(),
+            duration: 0,
+            yt: vid,
+        };
+        spotify::Collection { kind: "track".into(), name: track.title.clone(), artist: track.artist.clone(), cover: String::new(), tracks: vec![track] }
+    } else if from_youtube {
         emit.emit(Event::phase("youtube"));
         emit.emit(Event::log("Reading YouTube Music..."));
         ytmusic::collection(&o.input).await.map_err(|e| anyhow!("youtube: {e}"))?

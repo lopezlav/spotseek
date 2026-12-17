@@ -68,7 +68,20 @@ impl TState {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+/// State of a custom fallback URL pasted for a missing track (currently YouTube; extensible to
+/// other sources like SoundCloud later).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum CustomLinkState {
+    #[default]
+    Empty,
+    Invalid,
+    Checking,
+    Ready { url: String, title: String, duration: u32 },
+    Downloading,
+    Error(String),
+}
+
+#[derive(Clone, Debug)]
 pub struct Track {
     pub artist: String,
     pub title: String,
@@ -103,6 +116,45 @@ pub struct Track {
     pub format: String,
     /// The person deleted its file.
     pub gone: bool,
+    /// Custom YouTube URL input when the track was not found.
+    pub link_edit: TextEdit,
+    pub link_state: CustomLinkState,
+    pub(crate) link_checked_raw: String,
+    pub(crate) link_check_seq: u64,
+}
+
+impl Default for Track {
+    fn default() -> Self {
+        Track {
+            artist: String::new(),
+            title: String::new(),
+            album: String::new(),
+            id: String::new(),
+            duration: 0,
+            state: TState::Pending,
+            bytes: 0,
+            total: 0,
+            peer: String::new(),
+            youtube: false,
+            url: String::new(),
+            bitrate: 0,
+            path: String::new(),
+            have: String::new(),
+            started: 0.0,
+            finished: 0.0,
+            in_run: false,
+            cands: Vec::new(),
+            settled: false,
+            cand: None,
+            part: String::new(),
+            format: String::new(),
+            gone: false,
+            link_edit: TextEdit::new(""),
+            link_state: CustomLinkState::Empty,
+            link_checked_raw: String::new(),
+            link_check_seq: 0,
+        }
+    }
 }
 
 impl Track {
@@ -319,6 +371,10 @@ pub struct State {
     pub confirm_delete: Option<String>,
     /// The file that could not be deleted, and why.
     pub delete_error: Option<(String, String)>,
+    /// Active per-track downloads started from custom URLs on missing tracks (max 2 concurrent).
+    custom_runs: std::collections::HashMap<usize, backend::Run>,
+    /// Missing track indexes waiting to start their custom-URL download.
+    custom_queue: std::collections::VecDeque<usize>,
 }
 
 /// Moves a file to the system trash. On a disk with no trash, the file is removed.
@@ -434,6 +490,8 @@ impl State {
             dl_queue: Default::default(),
             confirm_delete: None,
             delete_error: None,
+            custom_runs: Default::default(),
+            custom_queue: Default::default(),
         }
     }
 
@@ -808,6 +866,7 @@ impl State {
             manual: self.settings.manual && !youtube_only,
             cover_out: if self.persist && self.cover.is_empty() { config_dir().join("covers").join(format!("{}.jpg", self.session_id)).to_string_lossy().into_owned() } else { String::new() },
             log: self.persist.then(|| config_dir().join("logs").join(format!("{stamp}.log"))),
+            ..Default::default()
         };
         let events = handle.clone();
         let exits = handle.clone();
@@ -890,6 +949,7 @@ impl State {
     }
 
     fn reset_run(&mut self) {
+        self.stop_custom_runs();
         self.dl_uri.clear();
         self.stage.clear();
         self.name.clear();
@@ -1258,6 +1318,219 @@ impl State {
             self.phase = Phase::Failed;
             self.error = msg.unwrap_or_default();
         }
+    }
+
+    // ---------------------------------------------------------------- custom links for missing tracks
+
+    /// Stops any in-flight custom-URL downloads (called when starting a new run or closing).
+    pub fn stop_custom_runs(&mut self) {
+        self.custom_queue.clear();
+        for (_, mut r) in self.custom_runs.drain() {
+            r.stop();
+        }
+    }
+
+    /// True if any missing track's custom URL input currently has focus.
+    pub fn custom_link_focused(&self) -> bool {
+        self.tracks.iter().any(|t| t.link_edit.focused)
+    }
+
+    /// True if any missing track is checking or downloading a custom link.
+    pub fn custom_link_busy(&self) -> bool {
+        self.tracks.iter().any(|t| matches!(t.link_state, CustomLinkState::Checking | CustomLinkState::Downloading))
+    }
+
+    /// Number of missing tracks with a verified link ready to download.
+    pub fn ready_custom_links(&self) -> usize {
+        self.tracks.iter().filter(|t| t.state == TState::Missing && matches!(t.link_state, CustomLinkState::Ready { .. })).count()
+    }
+
+    /// Watches missing tracks' custom URL inputs and triggers an async check whenever a URL changes.
+    pub fn sync_custom_links(&mut self) -> bool {
+        let mut changed = false;
+        let run_id = self.run_id;
+        for i in 0..self.tracks.len() {
+            if self.tracks[i].state != TState::Missing || matches!(self.tracks[i].link_state, CustomLinkState::Downloading) {
+                continue;
+            }
+            let raw = self.tracks[i].link_edit.text.trim().to_string();
+            if raw == self.tracks[i].link_checked_raw {
+                continue;
+            }
+            self.tracks[i].link_checked_raw = raw.clone();
+            self.tracks[i].link_check_seq += 1;
+            let seq = self.tracks[i].link_check_seq;
+            changed = true;
+            if raw.is_empty() {
+                self.tracks[i].link_state = CustomLinkState::Empty;
+                continue;
+            }
+            let Some(vid) = crate::explore::youtube_id(&raw) else {
+                self.tracks[i].link_state = CustomLinkState::Invalid;
+                continue;
+            };
+            let check_url = format!("https://www.youtube.com/watch?v={vid}");
+            self.tracks[i].link_state = CustomLinkState::Checking;
+            let Some(handle) = self.handle.clone() else { continue };
+            std::thread::spawn(move || {
+                let res = backend::check_url(&check_url);
+                handle.update(move |s, _| {
+                    if s.run_id != run_id {
+                        return;
+                    }
+                    let Some(t) = s.tracks.get_mut(i) else { return };
+                    if t.link_check_seq != seq || t.state != TState::Missing {
+                        return;
+                    }
+                    t.link_state = match res {
+                        Ok(info) if info.ok => CustomLinkState::Ready {
+                            url: if info.url.is_empty() { check_url } else { info.url },
+                            title: if !info.artist.is_empty() && !info.title.to_lowercase().contains(&info.artist.to_lowercase()) {
+                                format!("{} – {}", info.artist, info.title)
+                            } else {
+                                info.title
+                            },
+                            duration: info.duration,
+                        },
+                        Ok(info) => CustomLinkState::Error(if info.error.is_empty() { "unavailable".into() } else { info.error }),
+                        Err(e) => CustomLinkState::Error(e),
+                    };
+                });
+            });
+        }
+        changed
+    }
+
+    /// Starts (or queues) downloading missing track `i` from its verified custom URL.
+    pub fn download_custom_link(&mut self, i: usize) {
+        let Some(t) = self.tracks.get(i) else { return };
+        if t.state != TState::Missing || !matches!(t.link_state, CustomLinkState::Ready { .. }) {
+            return;
+        }
+        if !self.custom_queue.contains(&i) && !self.custom_runs.contains_key(&i) {
+            self.custom_queue.push_back(i);
+        }
+        self.pump_custom_downloads();
+    }
+
+    /// Downloads every missing track that currently has a verified Ready custom link.
+    pub fn download_all_ready_links(&mut self) {
+        let ready: Vec<usize> = self
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.state == TState::Missing && matches!(t.link_state, CustomLinkState::Ready { .. }))
+            .map(|(i, _)| i)
+            .collect();
+        for i in ready {
+            if !self.custom_queue.contains(&i) && !self.custom_runs.contains_key(&i) {
+                self.custom_queue.push_back(i);
+            }
+        }
+        self.pump_custom_downloads();
+    }
+
+    fn pump_custom_downloads(&mut self) {
+        while self.custom_runs.len() < 2 {
+            let Some(i) = self.custom_queue.pop_front() else { break };
+            let Some(t) = self.tracks.get_mut(i) else { continue };
+            let CustomLinkState::Ready { url, .. } = t.link_state.clone() else { continue };
+            if t.state != TState::Missing {
+                continue;
+            }
+            let out_dir = if self.out_dir.is_empty() { self.settings.dir.clone() } else { self.out_dir.clone() };
+            let req = backend::Request {
+                url: url.clone(),
+                dir: out_dir,
+                bitrate: self.settings.bitrate.clone(),
+                fallback: true,
+                youtube_only: true,
+                ask: false,
+                track_artist: t.artist.clone(),
+                track_title: t.title.clone(),
+                track_album: t.album.clone(),
+                track_id: t.id.clone(),
+                ..Default::default()
+            };
+            t.link_state = CustomLinkState::Downloading;
+            t.state = TState::YtDownload;
+            t.youtube = true;
+            t.peer = "YouTube".into();
+            t.url = url.clone();
+            t.started = history::now();
+            let Some(handle) = self.handle.clone() else { continue };
+            let run_id = self.run_id;
+            let ev_handle = handle.clone();
+            let ex_handle = handle.clone();
+            match Run::start(
+                &req,
+                move |e| ev_handle.update(move |s, _| if s.run_id == run_id { s.apply_custom_event(i, e) }),
+                move |msg| ex_handle.update(move |s, _| if s.run_id == run_id { s.custom_exited(i, msg) }),
+            ) {
+                Ok(run) => {
+                    self.custom_runs.insert(i, run);
+                }
+                Err(e) => {
+                    if let Some(t) = self.tracks.get_mut(i) {
+                        t.state = TState::Missing;
+                        t.link_state = CustomLinkState::Error(e);
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_custom_event(&mut self, i: usize, e: Event) {
+        let Some(t) = self.tracks.get_mut(i) else { return };
+        match e.ev.as_str() {
+            "track" => {
+                if !e.peer.is_empty() {
+                    t.peer = e.peer;
+                }
+                if !e.url.is_empty() {
+                    t.url = e.url;
+                }
+                if e.total > 0 {
+                    t.total = e.total;
+                }
+            }
+            "file" => {
+                t.path = e.path;
+                t.bitrate = e.bitrate;
+                t.state = TState::Done;
+                t.finished = history::now();
+                t.link_state = CustomLinkState::Empty;
+                t.link_edit = TextEdit::new("");
+                t.link_checked_raw.clear();
+                let (id, artist, title, path) = (t.id.clone(), t.artist.clone(), t.title.clone(), t.path.clone());
+                if let Some(lib) = self.have.lock().unwrap().as_mut() {
+                    lib.add(&id, &artist, &title, &path);
+                }
+                if let Some(lib) = self.library.lock().unwrap().as_mut() {
+                    lib.add(&id, &artist, &title, &path);
+                }
+                self.files = self.count(TState::Done);
+                self.save_session();
+            }
+            "error" => {
+                t.state = TState::Missing;
+                t.link_state = CustomLinkState::Error(e.message);
+            }
+            _ => {}
+        }
+    }
+
+    fn custom_exited(&mut self, i: usize, msg: Option<String>) {
+        self.custom_runs.remove(&i);
+        if let Some(t) = self.tracks.get_mut(i)
+            && t.state != TState::Done
+        {
+            t.state = TState::Missing;
+            if !matches!(t.link_state, CustomLinkState::Error(_)) {
+                t.link_state = CustomLinkState::Error(msg.unwrap_or_else(|| "download failed".into()));
+            }
+        }
+        self.pump_custom_downloads();
     }
 
     // ---------------------------------------------------------------- account
@@ -1674,7 +1947,7 @@ impl State {
         // A long gap (the app was asleep) counts as a short one.
         let dt = (now - self.last_tick).clamp(0.0, 0.25);
         self.last_tick = now;
-        let mut changed = false;
+        let mut changed = self.sync_custom_links();
         if let Some((left, _)) = self.countdown.as_mut() {
             changed = true;
             if self.focused {
@@ -2390,5 +2663,33 @@ mod tests {
         s.settings.youtube_only = false;
         s.ask_login_at_launch();
         assert!(s.login_open);
+    }
+
+    #[test]
+    fn custom_link_validation_and_ready_count() {
+        let mut s = State::new(None);
+        let mut t0 = Track::new("Artist", "Missing Song");
+        t0.state = TState::Missing;
+        let mut t1 = Track::new("Artist 2", "Found Song");
+        t1.state = TState::Done;
+        s.tracks = vec![t0, t1];
+
+        s.tracks[0].link_edit = TextEdit::new("not a url");
+        assert!(s.sync_custom_links());
+        assert_eq!(s.tracks[0].link_state, CustomLinkState::Invalid);
+        assert_eq!(s.ready_custom_links(), 0);
+
+        s.tracks[0].link_edit = TextEdit::new("https://youtu.be/c6r0kXgTzto");
+        assert!(s.sync_custom_links());
+        assert_eq!(s.tracks[0].link_state, CustomLinkState::Checking);
+        assert!(s.custom_link_busy());
+
+        s.tracks[0].link_state = CustomLinkState::Ready { url: "https://music.youtube.com/watch?v=c6r0kXgTzto".into(), title: "Basket – Fobofobia".into(), duration: 172 };
+        assert_eq!(s.ready_custom_links(), 1);
+
+        s.tracks[0].link_edit = TextEdit::new("");
+        assert!(s.sync_custom_links());
+        assert_eq!(s.tracks[0].link_state, CustomLinkState::Empty);
+        assert_eq!(s.ready_custom_links(), 0);
     }
 }

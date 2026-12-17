@@ -51,6 +51,8 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     } else if s.phase == Phase::Running {
         tx.wake_after(Duration::from_millis(if s.demo { 33 } else { 500 }));
+    } else if s.custom_link_busy() {
+        tx.wake_after(Duration::from_millis(250));
     }
     changed
 }
@@ -69,7 +71,7 @@ fn on_key(s: &mut State, ev: &KeyEvent, _: &mut Tx) -> bool {
                 s.set_tab(false);
             }
         }
-        Key::Text(t) if t == " " && s.open.is_some() && !(s.phase == Phase::Idle && s.link.focused) => {
+        Key::Text(t) if t == " " && s.open.is_some() && !(s.phase == Phase::Idle && s.link.focused) && !s.custom_link_focused() => {
             if let Some(d) = s.open.clone().and_then(|k| s.detail_of(&k)) {
                 if !d.path.is_empty() && !s.demo {
                     s.media.toggle(&d.path);
@@ -657,6 +659,34 @@ fn scene_settings_youtube_only(s: &mut State) {
     s.settings.youtube_only = true;
 }
 
+/// DONE screen with missing tracks showing the custom YouTube URL input in Empty, Checking, and Ready states.
+fn scene_missing_links(s: &mut State) {
+    scene_done(s);
+    for (i, t) in s.tracks.iter_mut().take(5).enumerate() {
+        if i == 1 {
+            t.state = TState::Missing;
+            t.path.clear();
+            t.link_edit = rune::TextEdit::new("https://youtu.be/c6r0kXgTzto");
+            t.link_checked_raw = "https://youtu.be/c6r0kXgTzto".into();
+            t.link_state = model::CustomLinkState::Ready {
+                url: "https://music.youtube.com/watch?v=c6r0kXgTzto".into(),
+                title: "Basket – Fobofobia".into(),
+                duration: 172,
+            };
+        } else if i == 2 {
+            t.state = TState::Missing;
+            t.path.clear();
+            t.link_edit = rune::TextEdit::new("https://youtube.com/watch?v=dQw4w9WgXcQ");
+            t.link_checked_raw = "https://youtube.com/watch?v=dQw4w9WgXcQ".into();
+            t.link_state = model::CustomLinkState::Checking;
+        } else if i == 3 {
+            t.state = TState::Missing;
+            t.path.clear();
+        }
+    }
+    s.tracks.truncate(6);
+}
+
 fn main() {
     rune::prewarm_gpu();
     let spec = AppSpec {
@@ -702,6 +732,7 @@ fn main() {
             ("explore-failed", scene_explore_failed),
             ("youtube-only", scene_youtube_only),
             ("settings-youtube-only", scene_settings_youtube_only),
+            ("missing-links", scene_missing_links),
             ("update", scene_update),
             ("updating", scene_updating),
             ("update-failed", scene_update_failed),
@@ -751,6 +782,7 @@ fn main() {
             if let Some(mut r) = s.run.take() {
                 r.stop();
             }
+            s.stop_custom_runs();
             s.media.stop();
             s.explore.stop();
         })

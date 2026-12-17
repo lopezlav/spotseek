@@ -50,6 +50,7 @@ const HELP: &str = "spotseek-backend --cli <spotify-url> -o <dir> [options]
   --state-dir DIR    keep the peer memory and the search cache here (default: the app's folder)
 
 spotseek-backend --cli --check-login --user NAME   (password on stdin)
+spotseek-backend --check-url <url>                 (verify a YouTube link and print JSON)
 spotseek-backend --latest | --update               (the newest release; install it)
 spotseek-backend --explore [--cache DIR] [--lang L] (Spotify pages, JSON lines on stdin/stdout)
 ";
@@ -73,6 +74,10 @@ struct Args {
     check_login: bool,
     help: bool,
     state_dir: String,
+    track_artist: String,
+    track_title: String,
+    track_album: String,
+    track_id: String,
 }
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -101,6 +106,10 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "parallel" => a.parallel = value("--parallel")?.parse().map_err(|_| "bad --parallel")?,
             "check-login" => a.check_login = true,
             "state-dir" => a.state_dir = value("--state-dir")?,
+            "track-artist" => a.track_artist = value("--track-artist")?,
+            "track-title" => a.track_title = value("--track-title")?,
+            "track-album" => a.track_album = value("--track-album")?,
+            "track-id" => a.track_id = value("--track-id")?,
             "h" | "help" => a.help = true,
             // Old flags of the Go backend that mean nothing here.
             "timings" | "extract-only" => {}
@@ -248,6 +257,19 @@ fn main() {
         let code = rt.block_on(async { if cmd == "--latest" { update::latest().await } else { update::update().await } });
         std::process::exit(code);
     }
+    if raw.first().map(String::as_str) == Some("--check-url") {
+        let url = raw.get(1).cloned().unwrap_or_default();
+        ensure_path();
+        clear_quarantine();
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio");
+        let out = rt.block_on(youtube::YtDlp::new("yt-dlp".into()).check_url(&url));
+        let v = match out {
+            Ok(info) => serde_json::json!({ "ok": true, "title": info.title, "artist": info.artist, "duration": info.duration, "url": info.url }),
+            Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }),
+        };
+        println!("{v}");
+        return;
+    }
     if raw.first().map(String::as_str) == Some("--explore") {
         let flag = |name: &str| raw.iter().position(|a| a == name).and_then(|i| raw.get(i + 1)).cloned();
         let cache = flag("--cache").map(PathBuf::from).or_else(|| default_state_dir().map(|d| d.join("explore"))).unwrap_or_else(|| PathBuf::from("explore"));
@@ -350,6 +372,10 @@ async fn run(args: Args) -> i32 {
         ytdlp: "yt-dlp".into(),
         parallel: args.parallel.clamp(1, 16),
         state_dir: if args.state_dir.is_empty() { default_state_dir() } else { Some(PathBuf::from(&args.state_dir)) },
+        track_artist: args.track_artist,
+        track_title: args.track_title,
+        track_album: args.track_album,
+        track_id: args.track_id,
     };
     match pipeline::run(o, emit.clone(), ctl_rx).await {
         Ok(()) => 0,
